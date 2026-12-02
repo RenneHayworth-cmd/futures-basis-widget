@@ -49,7 +49,7 @@ namespace BasisWidget
 
         public void SetGracePeriodMs(int ms)
         {
-            _graceUntilTick = Environment.TickCount + ms;
+            _graceUntilTick = MonotonicClock.ElapsedMs + ms;
         }
 
         public void SetShownRect(Rect rect)
@@ -164,7 +164,7 @@ namespace BasisWidget
                 return null;
             }
 
-            long now = Environment.TickCount;
+            long now = MonotonicClock.ElapsedMs;
             if (!IsHidden && now < _graceUntilTick)
             {
                 ClearTimers();

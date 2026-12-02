@@ -88,7 +88,7 @@ namespace BasisWidget
         private bool _exiting = false;
         private bool _fetchingIndex = false;
         private bool _fetchingIron = false;
-        private long _lastRevealRefreshTick = 0;
+        private long _lastRevealRefreshTick = -999999;
 
         private BasisSnapshotView _lastIndexView;
         private TableGroup _lastIronGroup;
@@ -821,7 +821,7 @@ namespace BasisWidget
             string action = _dock.OnTick(this, SetPeekVisual);
             if (action == "reveal")
             {
-                long now = Environment.TickCount;
+                long now = MonotonicClock.ElapsedMs;
                 if (now - _lastRevealRefreshTick >= 15000)
                 {
                     _lastRevealRefreshTick = now;
@@ -900,29 +900,19 @@ namespace BasisWidget
 
         private static Icon CreateTrayIcon()
         {
-            Bitmap bmp = new Bitmap(64, 64);
-            using (Graphics g = Graphics.FromImage(bmp))
+            try
             {
-                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                g.Clear(System.Drawing.Color.Transparent);
-                using (SolidBrush bg = new SolidBrush(System.Drawing.Color.FromArgb(31, 41, 55)))
-                using (System.Drawing.Pen border = new System.Drawing.Pen(System.Drawing.Color.FromArgb(37, 99, 235), 5f))
+                string exePath = System.Reflection.Assembly.GetExecutingAssembly().Location;
+                if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
                 {
-                    g.FillRectangle(bg, 4, 4, 56, 56);
-                    g.DrawRectangle(border, 4, 4, 56, 56);
-                }
-                using (Font f = new Font("Microsoft YaHei UI", 28f, System.Drawing.FontStyle.Bold, GraphicsUnit.Pixel))
-                using (SolidBrush fg = new SolidBrush(System.Drawing.Color.FromArgb(250, 250, 249)))
-                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-                {
-                    g.DrawString("贴", f, fg, new RectangleF(0, 2, 64, 64), sf);
+                    Icon extracted = System.Drawing.Icon.ExtractAssociatedIcon(exePath);
+                    if (extracted != null) return extracted;
                 }
             }
-            IntPtr hIcon = bmp.GetHicon();
-            System.Drawing.Icon icon = (System.Drawing.Icon)System.Drawing.Icon.FromHandle(hIcon).Clone();
-            bmp.Dispose();
-            return icon;
+            catch
+            {
+            }
+            return SystemIcons.Application;
         }
 
         private void TogglePinned(bool pinned)

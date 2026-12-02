@@ -25,49 +25,10 @@ New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
 $localSrc = Join-Path $stageRoot "src"
 Copy-Item -LiteralPath $srcDir -Destination $localSrc -Recurse -Force
 
-# 使用 .NET System.Drawing 生成 64x64 图标
-$iconPath = Join-Path $stageRoot "basis_widget.ico"
-Add-Type -AssemblyName System.Drawing
-$bmp = New-Object System.Drawing.Bitmap 64, 64
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-$g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
-$g.Clear([System.Drawing.Color]::Transparent)
-$bg = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(31, 41, 55))
-$pen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(37, 99, 235), 5)
-$g.FillRectangle($bg, 4, 4, 56, 56)
-$g.DrawRectangle($pen, 4, 4, 56, 56)
-$font = New-Object System.Drawing.Font ("Microsoft YaHei UI", 28, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
-$fg = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(250, 250, 249))
-$sf = New-Object System.Drawing.StringFormat
-$sf.Alignment = [System.Drawing.StringAlignment]::Center
-$sf.LineAlignment = [System.Drawing.StringAlignment]::Center
-$g.DrawString("贴", $font, $fg, (New-Object System.Drawing.RectangleF 0, 2, 64, 64), $sf)
-$g.Dispose()
-$pngMs = New-Object System.IO.MemoryStream
-$bmp.Save($pngMs, [System.Drawing.Imaging.ImageFormat]::Png)
-$pngBytes = $pngMs.ToArray()
-$pngMs.Dispose()
-$bmp.Dispose()
-$bg.Dispose(); $pen.Dispose(); $font.Dispose(); $fg.Dispose(); $sf.Dispose()
-
-$icoMs = New-Object System.IO.MemoryStream
-$bw = New-Object System.IO.BinaryWriter $icoMs
-$bw.Write([UInt16]0)
-$bw.Write([UInt16]1)
-$bw.Write([UInt16]1)
-$bw.Write([Byte]64)
-$bw.Write([Byte]64)
-$bw.Write([Byte]0)
-$bw.Write([Byte]0)
-$bw.Write([UInt16]1)
-$bw.Write([UInt16]32)
-$bw.Write([UInt32]$pngBytes.Length)
-$bw.Write([UInt32]22)
-$bw.Write($pngBytes)
-$bw.Flush()
-[System.IO.File]::WriteAllBytes($iconPath, $icoMs.ToArray())
-$bw.Dispose(); $icoMs.Dispose()
+$iconPath = Join-Path $localSrc "app.ico"
+if (-not (Test-Path -LiteralPath $iconPath)) {
+    throw "未找到图标文件：$iconPath"
+}
 
 $localExe = Join-Path $stageRoot "basis_widget_out.exe"
 $wpfDir = Join-Path $fwDir "WPF"
@@ -108,7 +69,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $distOut = if ($OutputDir) { $OutputDir } else { Join-Path $repoRoot "dist" }
 New-Item -ItemType Directory -Force -Path $distOut | Out-Null
-$targetExe = Join-Path $distOut "贴水悬浮看板.exe"
+$targetExe = Join-Path $distOut "贴水看板.exe"
 Copy-Item -LiteralPath $localExe -Destination $targetExe -Force
 
 $sizeKb = [Math]::Round((Get-Item -LiteralPath $targetExe).Length / 1024.0, 1)

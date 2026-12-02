@@ -651,7 +651,7 @@ namespace BasisWidget
                     mode, day, now.TimeOfDay >= ResumeTime, waitingClose, waitingLunch);
                 if (key != _lastKey) _lunchAttempts = 0;
 
-                long nowTick = Environment.TickCount;
+                long nowTick = MonotonicClock.ElapsedMs;
                 int minIntervalMs = (manual || mode == "盘中") ? 4500 : 115000;
                 bool due = (nowTick - _lastFetchTick) >= minIntervalMs || _lastView == null;
                 if (key != _lastKey || (due && (mode != "午休" || manual || _lunchAttempts < 3)))
@@ -815,12 +815,14 @@ namespace BasisWidget
                 if (missingFut.Count > 0)
                 {
                     Dictionary<string, Quote> em = FetchEastMoneyCffex(missingFut);
+                    DateTime emCheckNow = MarketCalendar.NowShanghai();
                     for (int i = 0; i < missingFut.Count; i++)
                     {
                         string c = missingFut[i];
                         string p = c.Substring(0, 2);
                         Quote fq = em.ContainsKey(c) ? em[c] : null;
-                        Quote matchedSpot = MatchSpot(spotCandidates[p], fq, checkNow, mode);
+                        List<Quote> validSpots = spotCandidates[p].Where(delegate(Quote sq) { return IsFresh(sq, emCheckNow, mode, false); }).ToList();
+                        Quote matchedSpot = MatchSpot(validSpots, fq, emCheckNow, mode);
                         if (matchedSpot != null)
                             freshPairs[c] = Tuple.Create(SavedQuote.FromQuote(matchedSpot, mode, false), fq);
                     }
@@ -1336,18 +1338,23 @@ namespace BasisWidget
             if (!codes.SequenceEqual(tradeCodes)) return missing;
 
             string dayStr = s.TradeDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            string closeIso = Formatting.FormatTimestamp(LastSessionWindow(s).Item2);
             string baseCode = codes[0];
             if (ListingStatus(baseCode, s) == "未挂牌") return missing;
 
-            if (_state.BaseQuote == null || _state.BaseCode != baseCode || !_state.BaseQuote.DayClose || _state.BaseQuote.TradeDate != dayStr)
+            if (_state.BaseQuote == null || _state.BaseCode != baseCode || !_state.BaseQuote.DayClose
+                || _state.BaseQuote.TradeDate != dayStr || _state.BaseQuote.TimeIso != closeIso)
                 missing.Add(baseCode);
             for (int i = 1; i < codes.Length; i++)
             {
                 string key = baseCode + "/" + codes[i];
                 IronPairCache pair;
-                if (!_state.Rows.TryGetValue(key, out pair) || !pair.DayClose || pair.TradeDate != dayStr)
-                    if (ListingStatus(codes[i], s) != "未挂牌")
-                        missing.Add(codes[i]);
+                bool pairValid = _state.Rows.TryGetValue(key, out pair)
+                    && pair != null && pair.DayClose && pair.TradeDate == dayStr
+                    && pair.Near != null && pair.Far != null
+                    && pair.Near.TimeIso == closeIso && pair.Far.TimeIso == closeIso;
+                if (!pairValid && ListingStatus(codes[i], s) != "未挂牌")
+                    missing.Add(codes[i]);
             }
             return missing;
         }
@@ -1360,7 +1367,7 @@ namespace BasisWidget
                 DateTime now = MarketCalendar.NowShanghai();
                 IronSession sess = ComputeSession(now);
                 string[] codes = MarketCalendar.IronContracts(sess.ContractDay);
-                long nowTick = Environment.TickCount;
+                long nowTick = MonotonicClock.ElapsedMs;
                 string sessKey = sess.Mode + "|" + sess.TradeDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + "|"
                     + (sess.Start.HasValue ? Formatting.FormatTimestamp(sess.Start.Value) : "");
 
@@ -1391,8 +1398,8 @@ namespace BasisWidget
                         if (now >= win.Item2.AddSeconds(15) && (manual || (nowTick - _lastCloseRetryTick) >= 15000))
                         {
                             _lastCloseRetryTick = nowTick;
-                            FillRecessCold(sess, codes);
-                            if (!IsRecessColdEmpty(sess)) _finalizedRecessKey = sessKey;
+                            bool fetched = FillRecessCold(sess, codes);
+                            if (fetched && !IsRecessColdEmpty(sess)) _finalizedRecessKey = sessKey;
                             SaveState();
                         }
                     }
@@ -1422,7 +1429,7 @@ namespace BasisWidget
 
         private void RefreshActive(IronSession sess, string[] codes)
         {
-            long started = Environment.TickCount;
+            long started = MonotonicClock.ElapsedMs;
             Dictionary<string, Quote> backup = new Dictionary<string, Quote>();
             bool needLookup = codes.Any(delegate(string c) { return ListingStatus(c, sess) == "挂牌待确认"; });
             bool refreshedList = needLookup && (started - _lastListCheckTick >= 60000);
@@ -1508,6 +1515,7 @@ namespace BasisWidget
             if (quotes.Count == 0) return;
             AddListed(quotes.Keys);
             string sessIso = Formatting.FormatTimestamp(start);
+            string closeIso = Formatting.FormatTimestamp(close);
             string dayStr = sess.TradeDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             string baseCode = codes[0];
             if (quotes.ContainsKey(baseCode))
@@ -1519,12 +1527,16 @@ namespace BasisWidget
                 bq.DayClose = true;
                 _state.BaseQuote = bq;
             }
-            if (_state.BaseQuote == null || !_state.BaseQuote.DayClose || _state.BaseCode != baseCode) return;
+            // 严格校验近月收盘价属于目标交易日与目标收盘时间，防止跨日错配
+            if (_state.BaseQuote == null || !_state.BaseQuote.DayClose || _state.BaseCode != baseCode
+                || _state.BaseQuote.TradeDate != dayStr || _state.BaseQuote.TimeIso != closeIso)
+                return;
             for (int i = 1; i < codes.Length; i++)
             {
                 string c = codes[i];
                 if (!quotes.ContainsKey(c)) continue;
                 SavedQuote farSq = SavedQuote.FromQuote(quotes[c], "日盘收盘", true);
+                if (farSq.TimeIso != closeIso) continue;
                 _state.Rows[baseCode + "/" + c] = new IronPairCache
                 {
                     Near = _state.BaseQuote,
@@ -1536,7 +1548,7 @@ namespace BasisWidget
             }
         }
 
-        private void FillRecessCold(IronSession sess, string[] codes)
+        private bool FillRecessCold(IronSession sess, string[] codes)
         {
             Tuple<DateTime, DateTime> win = LastSessionWindow(sess);
             IronSession lastSess = new IronSession
@@ -1559,25 +1571,42 @@ namespace BasisWidget
                 : (primary.ContainsKey(baseCode) ? primary[baseCode] : (backup.ContainsKey(baseCode) ? backup[baseCode] : null));
             string sessIso = Formatting.FormatTimestamp(win.Item1);
             string dayStr = sess.TradeDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            bool hasValid = (nearQuote != null || pairs.Count > 0);
             if (nearQuote != null)
             {
-                _state.BaseCode = baseCode;
-                SavedQuote sq = SavedQuote.FromQuote(nearQuote, lastSess.Mode, false);
-                sq.SessionIso = sessIso;
-                sq.TradeDate = dayStr;
-                _state.BaseQuote = sq;
+                string stampIso = Formatting.FormatTimestamp(nearQuote.Stamp);
+                if (_state.BaseQuote == null || _state.BaseCode != baseCode
+                    || string.CompareOrdinal(stampIso, _state.BaseQuote.TimeIso) >= 0)
+                {
+                    _state.BaseCode = baseCode;
+                    SavedQuote sq = SavedQuote.FromQuote(nearQuote, lastSess.Mode, false);
+                    sq.SessionIso = sessIso;
+                    sq.TradeDate = dayStr;
+                    _state.BaseQuote = sq;
+                }
             }
             foreach (KeyValuePair<string, Tuple<Quote, Quote>> kv in pairs)
             {
-                _state.Rows[baseCode + "/" + kv.Key] = new IronPairCache
+                string key = baseCode + "/" + kv.Key;
+                SavedQuote nearSq = SavedQuote.FromQuote(kv.Value.Item1, lastSess.Mode, false);
+                SavedQuote farSq = SavedQuote.FromQuote(kv.Value.Item2, lastSess.Mode, false);
+                IronPairCache old;
+                if (_state.Rows.TryGetValue(key, out old) && old != null && old.Near != null && old.Far != null)
                 {
-                    Near = SavedQuote.FromQuote(kv.Value.Item1, lastSess.Mode, false),
-                    Far = SavedQuote.FromQuote(kv.Value.Item2, lastSess.Mode, false),
+                    if (string.CompareOrdinal(nearSq.TimeIso, old.Near.TimeIso) < 0
+                        || string.CompareOrdinal(farSq.TimeIso, old.Far.TimeIso) < 0)
+                        continue;
+                }
+                _state.Rows[key] = new IronPairCache
+                {
+                    Near = nearSq,
+                    Far = farSq,
                     SessionIso = sessIso,
                     TradeDate = dayStr,
                     DayClose = false
                 };
             }
+            return hasValid;
         }
 
         private TableGroup BuildGroup(IronSession sess, string[] codes, DateTime now)

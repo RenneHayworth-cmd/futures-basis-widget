@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -7,6 +8,16 @@ using System.Web.Script.Serialization;
 
 namespace BasisWidget
 {
+    public static class MonotonicClock
+    {
+        private static readonly Stopwatch Sw = Stopwatch.StartNew();
+
+        public static long ElapsedMs
+        {
+            get { return Sw.ElapsedMilliseconds; }
+        }
+    }
+
     public enum DockEdge
     {
         None = 0,
