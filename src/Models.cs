@@ -102,7 +102,7 @@ namespace BasisWidget
         public double? X;
         public double? Y;
         public string Edge = "right";
-        public double Opacity = 0.96;
+        public double Opacity = 1.00;
         public bool AlwaysOnTop = true;
         public bool Pinned = false;
 

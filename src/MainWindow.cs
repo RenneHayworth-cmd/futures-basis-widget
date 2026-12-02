@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Forms;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -51,11 +52,11 @@ namespace BasisWidget
         private static readonly WpfBrush BrushWarn = FrozenBrush(0xB4, 0x53, 0x09);
         private static readonly WpfBrush BrushWarnDot = FrozenBrush(0xD9, 0x77, 0x06);
         private static readonly WpfBrush BrushCloseHoverBg = FrozenBrush(0xFE, 0xE2, 0xE2);
-        private static readonly WpfFontFamily FontMain = new WpfFontFamily("Microsoft YaHei UI, Segoe UI");
+        private static readonly WpfFontFamily FontMain = new WpfFontFamily("Segoe UI, Microsoft YaHei UI");
 
-        private const double WindowWidth = 426.0;
-        private const double TitleBarHeight = 32.0;
-        private static readonly double[] ColWidths = new double[] { 102, 68, 66, 46, 66, 76 };
+        private const double WindowWidth = 442.0;
+        private const double TitleBarHeight = 33.0;
+        private static readonly double[] ColWidths = new double[] { 106, 70, 68, 48, 68, 80 };
 
         private readonly WidgetSettings _settings;
         private readonly DockController _dock;
@@ -109,10 +110,12 @@ namespace BasisWidget
             Opacity = _settings.Opacity;
             Background = BrushCanvas;
             Width = WindowWidth;
-            Height = 472;
+            Height = 492;
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
-            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
+            TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
+            RenderOptions.SetClearTypeHint(this, ClearTypeHint.Enabled);
 
             BuildUi();
             BuildTray();
@@ -149,9 +152,24 @@ namespace BasisWidget
 
         private void OnLoaded(object sender, RoutedEventArgs e)
         {
+            ApplyDpiTextOptions();
             InitGeometry();
             TriggerIndexFetch(false);
             TriggerIronFetch(false);
+        }
+
+        private void ApplyDpiTextOptions()
+        {
+            double scale = 1.0;
+            PresentationSource src = PresentationSource.FromVisual(this);
+            if (src != null && src.CompositionTarget != null)
+            {
+                scale = src.CompositionTarget.TransformToDevice.M11;
+            }
+            // 125% 以上高分屏用 Ideal 获得平滑锐利的 DirectWrite 字形；100% 标准屏用 Display 对齐像素网格
+            TextOptions.SetTextFormattingMode(this, scale >= 1.20 ? TextFormattingMode.Ideal : TextFormattingMode.Display);
+            TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
+            RenderOptions.SetClearTypeHint(this, ClearTypeHint.Enabled);
         }
 
         private void InitGeometry()
@@ -198,15 +216,18 @@ namespace BasisWidget
             DockPanel.SetDock(headerRow, Dock.Top);
             dock.Children.Add(headerRow);
 
-            // 行容器
+            // 行容器（显式开启 ClearTypeHint 并设不透明背景，避免 ScrollViewer 降级为灰度抗锯齿）
             ScrollViewer sv = new ScrollViewer();
             sv.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
             sv.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
             sv.Background = BrushSurface;
+            RenderOptions.SetClearTypeHint(sv, ClearTypeHint.Enabled);
+            TextOptions.SetTextRenderingMode(sv, TextRenderingMode.ClearType);
 
             _rowsPanel = new StackPanel();
             _rowsPanel.Orientation = WpfOrientation.Vertical;
             _rowsPanel.Background = BrushSurface;
+            RenderOptions.SetClearTypeHint(_rowsPanel, ClearTypeHint.Enabled);
             sv.Content = _rowsPanel;
             dock.Children.Add(sv);
 
@@ -441,7 +462,7 @@ namespace BasisWidget
                 TextBlock tb = new TextBlock();
                 tb.Text = labels[i];
                 tb.FontFamily = FontMain;
-                tb.FontSize = 12;
+                tb.FontSize = 12.5;
                 tb.FontWeight = FontWeights.Medium;
                 tb.Foreground = BrushInkSecondary;
                 tb.HorizontalAlignment = i == 0 ? WpfHorizontalAlignment.Left : WpfHorizontalAlignment.Right;
@@ -532,7 +553,7 @@ namespace BasisWidget
             {
                 Text = grp.Name,
                 FontFamily = FontMain,
-                FontSize = 13,
+                FontSize = 13.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = BrushInk,
                 VerticalAlignment = WpfVerticalAlignment.Center
@@ -541,7 +562,7 @@ namespace BasisWidget
             {
                 Text = " " + grp.Code,
                 FontFamily = FontMain,
-                FontSize = 11,
+                FontSize = 11.5,
                 FontWeight = FontWeights.Medium,
                 Foreground = BrushInkSecondary,
                 VerticalAlignment = WpfVerticalAlignment.Center,
@@ -582,7 +603,7 @@ namespace BasisWidget
             b.Background = BrushSurface;
             b.BorderBrush = BrushLine;
             b.BorderThickness = isLast ? new Thickness(0) : new Thickness(0, 0, 0, 1);
-            b.Padding = new Thickness(0, 5.5, 0, 5.5);
+            b.Padding = new Thickness(0, 6, 0, 6);
             if (!string.IsNullOrEmpty(row.ToolTipText)) b.ToolTip = row.ToolTipText;
 
             b.MouseEnter += delegate { b.Background = BrushSubtle; };
@@ -600,27 +621,31 @@ namespace BasisWidget
                     CornerRadius = new CornerRadius(4),
                     Padding = new Thickness(5, 1, 5, 1)
                 };
-                badge.Child = new TextBlock
+                TextBlock badgeTb = new TextBlock
                 {
                     Text = row.Code,
                     FontFamily = FontMain,
-                    FontSize = 12.5,
-                    FontWeight = FontWeights.Medium,
+                    FontSize = 13,
+                    FontWeight = FontWeights.SemiBold,
                     Foreground = WpfBrushes.White
                 };
+                Typography.SetNumeralAlignment(badgeTb, FontNumeralAlignment.Tabular);
+                badge.Child = badgeTb;
                 codePanel.Children.Add(badge);
             }
             else
             {
-                codePanel.Children.Add(new TextBlock
+                TextBlock codeTb = new TextBlock
                 {
                     Text = row.Code,
                     FontFamily = FontMain,
-                    FontSize = 12.5,
+                    FontSize = 13,
                     FontWeight = FontWeights.Medium,
                     Foreground = BrushInk,
                     VerticalAlignment = WpfVerticalAlignment.Center
-                });
+                };
+                Typography.SetNumeralAlignment(codeTb, FontNumeralAlignment.Tabular);
+                codePanel.Children.Add(codeTb);
             }
             if (row.ShowWarnDot)
             {
@@ -661,22 +686,24 @@ namespace BasisWidget
 
             // 列 5: 年化（临近交割标注）
             StackPanel annPanel = new StackPanel { Orientation = WpfOrientation.Vertical, HorizontalAlignment = WpfHorizontalAlignment.Right, VerticalAlignment = WpfVerticalAlignment.Center, Margin = new Thickness(4, 0, 10, 0) };
-            annPanel.Children.Add(new TextBlock
+            TextBlock annTb = new TextBlock
             {
                 Text = row.AnnualText,
                 FontFamily = FontMain,
-                FontSize = 12.5,
+                FontSize = 13,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = BrushInk,
                 HorizontalAlignment = WpfHorizontalAlignment.Right
-            });
+            };
+            Typography.SetNumeralAlignment(annTb, FontNumeralAlignment.Tabular);
+            annPanel.Children.Add(annTb);
             if (row.NearDelivery)
             {
                 annPanel.Children.Add(new TextBlock
                 {
                     Text = "临近交割",
                     FontFamily = FontMain,
-                    FontSize = 10,
+                    FontSize = 10.5,
                     Foreground = BrushWarn,
                     HorizontalAlignment = WpfHorizontalAlignment.Right
                 });
@@ -691,17 +718,19 @@ namespace BasisWidget
 
         private static TextBlock MakeNumCell(string text, WpfBrush fg, bool bold, double rightPad)
         {
-            return new TextBlock
+            TextBlock tb = new TextBlock
             {
                 Text = text ?? "—",
                 FontFamily = FontMain,
-                FontSize = 12.5,
+                FontSize = 13,
                 FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal,
                 Foreground = fg,
                 HorizontalAlignment = WpfHorizontalAlignment.Right,
                 VerticalAlignment = WpfVerticalAlignment.Center,
                 Padding = new Thickness(4, 0, rightPad, 0)
             };
+            Typography.SetNumeralAlignment(tb, FontNumeralAlignment.Tabular);
+            return tb;
         }
 
         private void SetPeekVisual(DockEdge edge, bool active)
