@@ -87,7 +87,7 @@ namespace BasisWidget
             string text = GetUtf8(url);
             JavaScriptSerializer ser = new JavaScriptSerializer();
             ser.MaxJsonLength = 8 * 1024 * 1024;
-            return ser.Deserialize<Dictionary<string, object>>(text);
+            return ser.DeserializeObject(text) as Dictionary<string, object>;
         }
     }
 
@@ -163,6 +163,7 @@ namespace BasisWidget
 
         private static readonly TimeSpan OpenTime = new TimeSpan(9, 30, 0);
         private static readonly TimeSpan LunchTime = new TimeSpan(11, 30, 0);
+        private static readonly TimeSpan LunchConfirmTime = new TimeSpan(11, 30, 18);
         private static readonly TimeSpan ResumeTime = new TimeSpan(13, 0, 0);
         private static readonly TimeSpan CloseTime = new TimeSpan(15, 0, 0);
         private static readonly TimeSpan CloseConfirmTime = new TimeSpan(15, 2, 0);
@@ -586,7 +587,12 @@ namespace BasisWidget
         private static bool IsFresh(Quote q, DateTime now, string mode, bool future)
         {
             if (q == null || q.Stamp.Date != now.Date) return false;
-            DateTime anchor = mode == "午休" ? now.Date.Add(LunchTime) : now;
+            DateTime anchor = now;
+            if (mode == "午休")
+            {
+                anchor = now.Date.Add(LunchTime);
+                if (!future && q.Stamp.TimeOfDay < LunchTime) return false;
+            }
             TimeSpan start = anchor.TimeOfDay >= ResumeTime ? ResumeTime : OpenTime;
             double age = (anchor - q.Stamp).TotalSeconds;
             double late = (future && mode == "午休") ? 59.0 : 5.0;
@@ -597,7 +603,16 @@ namespace BasisWidget
         {
             if (q == null || string.IsNullOrEmpty(q.TimeIso)) return false;
             string dayStr = day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            return q.Kind == mode && q.TimeIso.StartsWith(dayStr) && (mode != "收盘" || q.ConfirmedClose);
+            if (q.Kind != mode || !q.TimeIso.StartsWith(dayStr)) return false;
+            if (mode == "收盘") return q.ConfirmedClose;
+            if (mode == "午休")
+            {
+                // 午休现货必须 >= 11:30:00；期货行的配对现货也必须 >= 11:30:00
+                if (q.Spot != null)
+                    return q.Spot.ParsedTime().TimeOfDay >= LunchTime;
+                return q.ParsedTime().TimeOfDay >= LunchTime;
+            }
+            return true;
         }
 
         private static bool Remember(Dictionary<string, SavedQuote> store, string key, SavedQuote value)
@@ -631,8 +646,9 @@ namespace BasisWidget
                 ComputeSession(now, out mode, out day, out waitSec);
 
                 bool waitingClose = (mode == "收盘" && day.Date == now.Date && now.TimeOfDay < CloseConfirmTime);
-                string key = string.Format(CultureInfo.InvariantCulture, "{0}|{1:yyyy-MM-dd}|{2}|{3}",
-                    mode, day, now.TimeOfDay >= ResumeTime, waitingClose);
+                bool waitingLunch = (mode == "午休" && day.Date == now.Date && now.TimeOfDay < LunchConfirmTime);
+                string key = string.Format(CultureInfo.InvariantCulture, "{0}|{1:yyyy-MM-dd}|{2}|{3}|{4}",
+                    mode, day, now.TimeOfDay >= ResumeTime, waitingClose, waitingLunch);
                 if (key != _lastKey) _lunchAttempts = 0;
 
                 long nowTick = Environment.TickCount;
@@ -653,6 +669,8 @@ namespace BasisWidget
                 ComputeSession(afterNow, out endMode, out endDay, out endWait);
                 if (endMode != mode || endDay != day) endWait = 0.5;
                 else if (mode == "盘中") endWait = Math.Min(endWait, 5.0);
+                else if (waitingLunch) endWait = Math.Max(0.5, (day.Date.Add(LunchConfirmTime) - afterNow).TotalSeconds);
+                else if (mode == "午休" && _lunchAttempts < 3 && _lastView.HasError) endWait = Math.Min(endWait, 60.0);
                 else if (waitingClose) endWait = Math.Max(0.5, (day.Date.Add(CloseConfirmTime) - afterNow).TotalSeconds);
                 else if (mode == "收盘" && day.Date == afterNow.Date && _lastView.HasError) endWait = Math.Min(endWait, 120.0);
 
@@ -744,7 +762,8 @@ namespace BasisWidget
                     }
                 }
             }
-            else if (mode == "盘中" || missingContracts.Count > 0 || missingSpotProds.Count > 0)
+            else if (mode == "盘中" || ((missingContracts.Count > 0 || missingSpotProds.Count > 0)
+                && (mode != "午休" || now.TimeOfDay >= LunchConfirmTime)))
             {
                 if (mode == "午休") _lunchAttempts++;
                 string[] spotSyms = new string[] { "sh000905", "sh000852" };
@@ -753,7 +772,13 @@ namespace BasisWidget
 
                 Task<Dictionary<string, Quote>> tcTask = Task.Run(delegate { return FetchTencent(spotSyms); });
                 Task<Dictionary<string, Quote>> snTask = Task.Run(delegate { return FetchSina(sinaList); });
-                Task.WaitAll(tcTask, snTask);
+                Task<Quote> lunchIcTask = mode == "午休"
+                    ? Task.Run(delegate { return FetchLunchIndex("sh000905", now.Date); })
+                    : Task.FromResult<Quote>(null);
+                Task<Quote> lunchImTask = mode == "午休"
+                    ? Task.Run(delegate { return FetchLunchIndex("sh000852", now.Date); })
+                    : Task.FromResult<Quote>(null);
+                Task.WaitAll(tcTask, snTask, lunchIcTask, lunchImTask);
 
                 Dictionary<string, Quote> tc = tcTask.Result;
                 Dictionary<string, Quote> sn = snTask.Result;
@@ -765,13 +790,13 @@ namespace BasisWidget
                     string p = products[i];
                     string sym = prodSymbol[p];
                     List<Quote> cands = new List<Quote>();
-                    if (tc.ContainsKey(sym) && IsFresh(tc[sym], checkNow, mode, false)) cands.Add(tc[sym]);
-                    if (sn.ContainsKey(sym) && IsFresh(sn[sym], checkNow, mode, false)) cands.Add(sn[sym]);
-                    if (cands.Count == 0 && mode == "午休")
+                    if (mode == "午休")
                     {
-                        Quote lq = FetchLunchIndex(sym, now.Date);
+                        Quote lq = (p == "IC") ? lunchIcTask.Result : lunchImTask.Result;
                         if (IsFresh(lq, checkNow, mode, false)) cands.Add(lq);
                     }
+                    if (tc.ContainsKey(sym) && IsFresh(tc[sym], checkNow, mode, false)) cands.Add(tc[sym]);
+                    if (sn.ContainsKey(sym) && IsFresh(sn[sym], checkNow, mode, false)) cands.Add(sn[sym]);
                     spotCandidates[p] = cands;
                     if (cands.Count > 0) freshSpots[p] = cands[0];
                 }
@@ -975,6 +1000,7 @@ namespace BasisWidget
         private long _lastCloseRetryTick = -999999;
         private long _lastListCheckTick = -999999;
         private string _activeSessionKey = "";
+        private string _finalizedRecessKey = "";
         private HashSet<string> _currentPairs = new HashSet<string>();
         private string _currentBase = null;
 
@@ -1285,10 +1311,21 @@ namespace BasisWidget
             _state.Listed = set.OrderBy(delegate(string s) { return s; }).ToList();
         }
 
+        private bool IsRecess(IronSession s)
+        {
+            return s.Mode == "盘中休市" || s.Mode == "午间休市" || s.Mode == "夜盘休市";
+        }
+
         private bool IsRecessColdEmpty(IronSession s)
         {
-            return (s.Mode == "盘中休市" || s.Mode == "午间休市" || s.Mode == "夜盘休市")
-                && _state.BaseQuote == null && _state.Rows.Count == 0;
+            return IsRecess(s) && _state.BaseQuote == null && _state.Rows.Count == 0;
+        }
+
+        private bool NeedsRecessFinalize(IronSession s, string sessKey)
+        {
+            if (!IsRecess(s)) return false;
+            if (IsRecessColdEmpty(s)) return true;
+            return _finalizedRecessKey != sessKey;
         }
 
         private List<string> DayCloseMissing(IronSession s, string[] codes)
@@ -1348,21 +1385,34 @@ namespace BasisWidget
                             SaveState();
                         }
                     }
-                    else if (IsRecessColdEmpty(sess) && (manual || (nowTick - _lastCloseRetryTick) >= 120000))
+                    else if (NeedsRecessFinalize(sess, sessKey))
                     {
-                        _lastCloseRetryTick = nowTick;
-                        FillRecessCold(sess, codes);
-                        SaveState();
+                        Tuple<DateTime, DateTime> win = LastSessionWindow(sess);
+                        if (now >= win.Item2.AddSeconds(15) && (manual || (nowTick - _lastCloseRetryTick) >= 15000))
+                        {
+                            _lastCloseRetryTick = nowTick;
+                            FillRecessCold(sess, codes);
+                            if (!IsRecessColdEmpty(sess)) _finalizedRecessKey = sessKey;
+                            SaveState();
+                        }
                     }
                 }
 
                 DateTime after = MarketCalendar.NowShanghai();
                 IronSession afterSess = ComputeSession(after);
                 string[] afterCodes = MarketCalendar.IronContracts(afterSess.ContractDay);
+                string afterKey = afterSess.Mode + "|" + afterSess.TradeDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + "|"
+                    + (afterSess.Start.HasValue ? Formatting.FormatTimestamp(afterSess.Start.Value) : "");
                 double wait = (afterSess.End - after).TotalSeconds;
                 if (afterSess.Start.HasValue) wait = Math.Min(wait, 5.0);
-                else if (DayCloseMissing(afterSess, afterCodes).Count > 0 || IsRecessColdEmpty(afterSess))
+                else if (DayCloseMissing(afterSess, afterCodes).Count > 0)
                     wait = Math.Min(wait, 120.0);
+                else if (NeedsRecessFinalize(afterSess, afterKey))
+                {
+                    Tuple<DateTime, DateTime> win = LastSessionWindow(afterSess);
+                    double toReady = (win.Item2.AddSeconds(15) - after).TotalSeconds;
+                    wait = Math.Min(wait, toReady > 0 ? toReady : 60.0);
+                }
 
                 TableGroup group = BuildGroup(afterSess, afterCodes, after);
                 bool live = afterSess.Start.HasValue;
