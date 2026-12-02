@@ -1,0 +1,8 @@
+dist/
+build/
+*.exe
+*.pdb
+*.tmp
+.vs/
+bin/
+obj/
