@@ -1395,11 +1395,13 @@ namespace BasisWidget
                     else if (NeedsRecessFinalize(sess, sessKey))
                     {
                         Tuple<DateTime, DateTime> win = LastSessionWindow(sess);
-                        if (now >= win.Item2.AddSeconds(15) && (manual || (nowTick - _lastCloseRetryTick) >= 15000))
+                        bool coldEmpty = IsRecessColdEmpty(sess);
+                        if (now >= win.Item2.AddSeconds(15) && (manual || !coldEmpty || (nowTick - _lastCloseRetryTick) >= 120000))
                         {
                             _lastCloseRetryTick = nowTick;
-                            bool fetched = FillRecessCold(sess, codes);
-                            if (fetched && !IsRecessColdEmpty(sess)) _finalizedRecessKey = sessKey;
+                            FillRecessCold(sess, codes);
+                            // 已有缓存时最多收尾拉取一次即锁定，避免休市循环重试；仅缓存全空时才按 2 分钟继续重试
+                            if (!IsRecessColdEmpty(sess)) _finalizedRecessKey = sessKey;
                             SaveState();
                         }
                     }
@@ -1418,7 +1420,7 @@ namespace BasisWidget
                 {
                     Tuple<DateTime, DateTime> win = LastSessionWindow(afterSess);
                     double toReady = (win.Item2.AddSeconds(15) - after).TotalSeconds;
-                    wait = Math.Min(wait, toReady > 0 ? toReady : 60.0);
+                    wait = Math.Min(wait, toReady > 0 ? toReady : 120.0);
                 }
 
                 TableGroup group = BuildGroup(afterSess, afterCodes, after);
@@ -1436,7 +1438,7 @@ namespace BasisWidget
             if (refreshedList)
             {
                 _lastListCheckTick = started;
-                backup = QueryEastMoneyValid(sess, codes, MarketCalendar.NowShanghai());
+                backup = QueryEastMoneyValid(sess, codes, null);
             }
             List<string> listed = codes.Where(delegate(string c) { return ListingStatus(c, sess) == "已挂牌"; }).ToList();
             List<string> targets = codes.Where(delegate(string c) { return listed.Contains(c) || (refreshedList && ListingStatus(c, sess) == "挂牌待确认"); }).ToList();
@@ -1444,13 +1446,14 @@ namespace BasisWidget
             Dictionary<string, Quote> primary = new Dictionary<string, Quote>();
             if (targets.Count > 0)
             {
-                primary = FilterValid(FetchSinaIron(targets, sess), targets, sess, MarketCalendar.NowShanghai());
+                Dictionary<string, Quote> sinaRaw = FetchSinaIron(targets, sess);
+                primary = FilterValid(sinaRaw, targets, sess, MarketCalendar.NowShanghai());
                 if (primary.Count > 0) AddListed(primary.Keys);
             }
             Dictionary<string, Tuple<Quote, Quote>> pairs = MatchPairs(codes, primary, backup);
             if (!refreshedList && pairs.Count < Math.Max(0, listed.Count - 1))
             {
-                backup = QueryEastMoneyValid(sess, listed, MarketCalendar.NowShanghai());
+                backup = QueryEastMoneyValid(sess, listed, null);
                 pairs = MatchPairs(codes, primary, backup);
             }
 
@@ -1491,7 +1494,7 @@ namespace BasisWidget
             }
         }
 
-        private Dictionary<string, Quote> QueryEastMoneyValid(IronSession sess, IEnumerable<string> codes, DateTime anchor)
+        private Dictionary<string, Quote> QueryEastMoneyValid(IronSession sess, IEnumerable<string> codes, DateTime? fixedAnchor)
         {
             Tuple<Dictionary<string, Quote>, bool> res = FetchEastMoneyIron();
             Dictionary<string, Quote> all = res.Item1;
@@ -1506,6 +1509,7 @@ namespace BasisWidget
             {
                 _state.ListingDay = sess.TradeDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             }
+            DateTime anchor = fixedAnchor.HasValue ? fixedAnchor.Value : MarketCalendar.NowShanghai();
             return FilterValid(all, codes, sess, anchor);
         }
 
@@ -1609,6 +1613,15 @@ namespace BasisWidget
             return hasValid;
         }
 
+        private static bool IsValidCachedPair(IronPairCache pair)
+        {
+            if (pair == null || pair.Near == null || pair.Far == null) return false;
+            if (!pair.DayClose) return true;
+            if (string.IsNullOrEmpty(pair.TradeDate)) return false;
+            string expectedClose = pair.TradeDate + " 15:00:00";
+            return pair.Near.TimeIso == expectedClose && pair.Far.TimeIso == expectedClose;
+        }
+
         private TableGroup BuildGroup(IronSession sess, string[] codes, DateTime now)
         {
             string baseCode = codes[0];
@@ -1665,7 +1678,7 @@ namespace BasisWidget
 
                 string key = baseCode + "/" + code;
                 IronPairCache pair;
-                if (_state.Rows.TryGetValue(key, out pair) && pair != null && pair.Near != null && pair.Far != null)
+                if (_state.Rows.TryGetValue(key, out pair) && IsValidCachedPair(pair))
                 {
                     DateTime stampDt = pair.Near.ParsedTime() <= pair.Far.ParsedTime() ? pair.Near.ParsedTime() : pair.Far.ParsedTime();
                     bool fresh = IsSavedFresh(pair.TradeDate, pair.SessionIso, pair.DayClose, stampDt,
