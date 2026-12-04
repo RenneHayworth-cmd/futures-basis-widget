@@ -7,6 +7,7 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Xml.Linq;
@@ -89,11 +90,114 @@ namespace BasisWidget
             ser.MaxJsonLength = 8 * 1024 * 1024;
             return ser.DeserializeObject(text) as Dictionary<string, object>;
         }
+
+        public static bool TryGetUtf8(string url, out string body, out int statusCode)
+        {
+            body = null;
+            statusCode = 0;
+            HttpClient[] clients = new HttpClient[] { ProxyClient, DirectClient };
+            for (int i = 0; i < clients.Length; i++)
+            {
+                try
+                {
+                    using (HttpResponseMessage resp = clients[i].GetAsync(url).GetAwaiter().GetResult())
+                    {
+                        statusCode = (int)resp.StatusCode;
+                        if (resp.IsSuccessStatusCode)
+                        {
+                            byte[] bytes = resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+                            body = Encoding.UTF8.GetString(bytes);
+                            return true;
+                        }
+                        if (resp.StatusCode == HttpStatusCode.NotFound)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return false;
+        }
+    }
+
+    public static class HolidaySyncService
+    {
+        private static readonly object SyncLock = new object();
+
+        // NateScarlet/holiday-cn（与国务院办公厅年度放假通知同步，提供国内免代理 CDN 与 GitHub 源站兜底）
+        private static readonly string[] MirrorTemplates = new string[]
+        {
+            "https://fastly.jsdelivr.net/gh/NateScarlet/holiday-cn@master/{0}.json",
+            "https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master/{0}.json",
+            "https://gcore.jsdelivr.net/gh/NateScarlet/holiday-cn@master/{0}.json",
+            "https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/{0}.json"
+        };
+
+        public static bool SyncMissingYears(DateTime now, bool force)
+        {
+            return SyncMissingYears(now, force, DefaultFetch);
+        }
+
+        private static Tuple<bool, string, int> DefaultFetch(string url)
+        {
+            string body;
+            int code;
+            bool ok = QuoteHttp.TryGetUtf8(url, out body, out code);
+            return Tuple.Create(ok, body, code);
+        }
+
+        public static bool SyncMissingYears(DateTime now, bool force, Func<string, Tuple<bool, string, int>> fetcher)
+        {
+            lock (SyncLock)
+            {
+                List<int> pending = MarketCalendar.GetYearsNeedingFetch(now, force);
+                if (pending.Count == 0) return false;
+
+                bool anyUpdated = false;
+                for (int i = 0; i < pending.Count; i++)
+                {
+                    int year = pending[i];
+                    bool loaded = false;
+
+                    for (int m = 0; m < MirrorTemplates.Length; m++)
+                    {
+                        string url = string.Format(CultureInfo.InvariantCulture, MirrorTemplates[m], year);
+                        Tuple<bool, string, int> res = null;
+                        try { res = fetcher(url); }
+                        catch { res = null; }
+                        if (res == null) continue;
+
+                        if (res.Item1 && !string.IsNullOrEmpty(res.Item2))
+                        {
+                            List<DateTime> dates = MarketCalendar.ParseHolidayCnJson(res.Item2, year);
+                            if (dates != null)
+                            {
+                                if (MarketCalendar.MergeYearHolidays(year, dates, now))
+                                    anyUpdated = true;
+                                loaded = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    // 无论 404 还是网络异常，均记录本次尝试时间（当年缺失按天重试，11月起下一年按周检查）
+                    if (!loaded)
+                    {
+                        MarketCalendar.MarkYearChecked(year, now);
+                    }
+                }
+                return anyUpdated;
+            }
+        }
     }
 
     internal sealed class SavedQuote
     {
         public double Price;
+        public double? Previous;
         public double? Change;
         public double? ChangePct;
         public string TimeIso;
@@ -104,6 +208,7 @@ namespace BasisWidget
         public string TradeDate;
         public bool DayClose;
         public SavedQuote Spot; // for index contract rows
+        public int ChangeBasisVersion;
 
         public DateTime ParsedTime()
         {
@@ -119,6 +224,9 @@ namespace BasisWidget
         {
             SavedQuote s = new SavedQuote();
             s.Price = Math.Round(q.Price, 2, MidpointRounding.AwayFromZero);
+            s.Previous = (q.Previous.HasValue && !double.IsNaN(q.Previous.Value) && !double.IsInfinity(q.Previous.Value) && q.Previous.Value > 0)
+                ? (double?)Math.Round(q.Previous.Value, 4, MidpointRounding.AwayFromZero)
+                : null;
             s.Change = q.Change.HasValue ? (double?)Math.Round(q.Change.Value, 2, MidpointRounding.AwayFromZero) : null;
             s.ChangePct = q.ChangePct.HasValue ? (double?)Math.Round(q.ChangePct.Value, 2, MidpointRounding.AwayFromZero) : null;
             s.TimeIso = Formatting.FormatTimestamp(q.Stamp);
@@ -137,7 +245,7 @@ namespace BasisWidget
         public Dictionary<string, SavedQuote> Rows = new Dictionary<string, SavedQuote>();
     }
 
-    internal sealed class IronPairCache
+    internal sealed class DcePairCache
     {
         public SavedQuote Near;
         public SavedQuote Far;
@@ -146,20 +254,38 @@ namespace BasisWidget
         public bool DayClose;
     }
 
-    internal sealed class IronCacheState
+    internal sealed class DceCacheState
     {
         public List<string> Listed = new List<string>();
         public string ListingDay;
         public string BaseCode;
         public SavedQuote BaseQuote;
-        public Dictionary<string, IronPairCache> Rows = new Dictionary<string, IronPairCache>();
+        public Dictionary<string, DcePairCache> Rows = new Dictionary<string, DcePairCache>();
     }
 
     public sealed class IndexBasisEngine
     {
-        private static readonly Regex ContractRegex = new Regex(@"^(IC|IM)\d{2}(0[1-9]|1[012])$", RegexOptions.Compiled);
+        internal const int PrevSettleChangeBasisVersion = 2;
+
+        private static readonly Regex ContractRegex = new Regex(@"^(IH|IF|IC|IM)\d{2}(0[1-9]|1[012])$", RegexOptions.Compiled);
         private static readonly Regex TencentRegex = new Regex(@"v_(\w+)=""([^""]*)""", RegexOptions.Compiled);
         private static readonly Regex SinaRegex = new Regex(@"hq_str_(\w+)=""([^""]*)""", RegexOptions.Compiled);
+
+        private static readonly Dictionary<string, string> ProductSpotSymbols = new Dictionary<string, string>
+        {
+            { "IH", "sh000016" },
+            { "IF", "sh000300" },
+            { "IC", "sh000905" },
+            { "IM", "sh000852" }
+        };
+
+        private static readonly Dictionary<string, string> ProductDisplayNames = new Dictionary<string, string>
+        {
+            { "IH", "上证50" },
+            { "IF", "沪深300" },
+            { "IC", "中证500" },
+            { "IM", "中证1000" }
+        };
 
         private static readonly TimeSpan OpenTime = new TimeSpan(9, 30, 0);
         private static readonly TimeSpan LunchTime = new TimeSpan(11, 30, 0);
@@ -175,13 +301,20 @@ namespace BasisWidget
         private int _lunchAttempts = 0;
         private long _lastFetchTick = -999999;
         private BasisSnapshotView _lastView;
+        private int _viewVersion = 0;
+        private int _appliedViewVersion = 0;
 
         public IndexBasisEngine(string cachePath)
         {
             _cachePath = cachePath;
         }
 
-        private void EnsureLoaded()
+        public void InvalidateView()
+        {
+            Interlocked.Increment(ref _viewVersion);
+        }
+
+        internal void EnsureLoaded()
         {
             if (_state != null) return;
             try
@@ -200,6 +333,15 @@ namespace BasisWidget
             if (_state.Contracts == null) _state.Contracts = new Dictionary<string, string>();
             if (_state.Spots == null) _state.Spots = new Dictionary<string, SavedQuote>();
             if (_state.Rows == null) _state.Rows = new Dictionary<string, SavedQuote>();
+            foreach (KeyValuePair<string, SavedQuote> kv in _state.Rows)
+            {
+                SavedQuote row = kv.Value;
+                if (row != null && row.ChangeBasisVersion < PrevSettleChangeBasisVersion)
+                {
+                    row.Change = null;
+                    row.ChangePct = null;
+                }
+            }
         }
 
         private void SaveState()
@@ -281,7 +423,7 @@ namespace BasisWidget
                 n++;
             }
             Dictionary<string, Tuple<string, bool>> map = new Dictionary<string, Tuple<string, bool>>();
-            string[] prods = new string[] { "IC", "IM" };
+            string[] prods = BasisCatalog.IndexSymbols;
             for (int p = 0; p < prods.Length; p++)
             {
                 for (int i = 0; i < months.Count; i++)
@@ -294,14 +436,16 @@ namespace BasisWidget
 
         private static bool IsCompleteListing(Dictionary<string, string> listed)
         {
-            if (listed == null || listed.Count != 8) return false;
-            int ic = 0, im = 0;
+            if (listed == null || listed.Count != 16) return false;
+            int ih = 0, iff = 0, ic = 0, im = 0;
             foreach (string c in listed.Keys)
             {
-                if (c.StartsWith("IC")) ic++;
+                if (c.StartsWith("IH")) ih++;
+                else if (c.StartsWith("IF")) iff++;
+                else if (c.StartsWith("IC")) ic++;
                 else if (c.StartsWith("IM")) im++;
             }
-            return ic == 4 && im == 4;
+            return ih == 4 && iff == 4 && ic == 4 && im == 4;
         }
 
         private Dictionary<string, Tuple<string, bool>> ResolveContracts(DateTime day)
@@ -389,7 +533,7 @@ namespace BasisWidget
             return result;
         }
 
-        private static Dictionary<string, Quote> FetchSina(IEnumerable<string> symbols)
+        internal static Dictionary<string, Quote> FetchSina(IEnumerable<string> symbols)
         {
             Dictionary<string, Quote> result = new Dictionary<string, Quote>();
             try
@@ -408,7 +552,7 @@ namespace BasisWidget
                     bool future = name.StartsWith("nf_");
                     int dayIdx = future ? 36 : 30;
                     int timeIdx = future ? 37 : 31;
-                    int prevIdx = future ? 13 : 2;
+                    int prevIdx = future ? 14 : 2;
                     if (f.Length <= Math.Max(dayIdx, timeIdx)) continue;
                     DateTime stamp;
                     if (!DateTime.TryParseExact(f[dayIdx] + " " + f[timeIdx], "yyyy-MM-dd HH:mm:ss",
@@ -425,7 +569,7 @@ namespace BasisWidget
             return result;
         }
 
-        private static Dictionary<string, Quote> FetchEastMoneyCffex(IEnumerable<string> codes)
+        internal static Dictionary<string, Quote> FetchEastMoneyCffex(IEnumerable<string> codes)
         {
             Dictionary<string, Quote> result = new Dictionary<string, Quote>();
             try
@@ -448,7 +592,7 @@ namespace BasisWidget
                         continue;
                     DateTime stamp = MarketCalendar.FromUnixSeconds(utime);
                     double? p = row.ContainsKey("p") ? Formatting.ParsePositive(Convert.ToString(row["p"], CultureInfo.InvariantCulture)) : null;
-                    double? prev = row.ContainsKey("qrspj") ? Formatting.ParsePositive(Convert.ToString(row["qrspj"], CultureInfo.InvariantCulture)) : null;
+                    double? prev = row.ContainsKey("zjsj") ? Formatting.ParsePositive(Convert.ToString(row["zjsj"], CultureInfo.InvariantCulture)) : null;
                     Quote q = Quote.Create(p, prev, stamp, "东方财富");
                     if (q != null) result[code] = q;
                 }
@@ -550,9 +694,9 @@ namespace BasisWidget
             }
         }
 
-        private static Dictionary<string, double?> FetchCffexCloses(DateTime day)
+        internal static Dictionary<string, Tuple<double?, double?>> FetchCffexCloses(DateTime day)
         {
-            Dictionary<string, double?> result = new Dictionary<string, double?>();
+            Dictionary<string, Tuple<double?, double?>> result = new Dictionary<string, Tuple<double?, double?>>();
             try
             {
                 string url = string.Format(CultureInfo.InvariantCulture,
@@ -561,21 +705,27 @@ namespace BasisWidget
                 string[] lines = text.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
                 if (lines.Length < 2) return result;
                 string[] headers = lines[0].Split(',');
-                int codeIdx = -1, closeIdx = -1;
+                int codeIdx = -1, closeIdx = -1, prevSettleIdx = -1;
                 for (int i = 0; i < headers.Length; i++)
                 {
-                    string h = headers[i].Trim().Trim('"');
+                    string h = headers[i].Trim().Trim('\uFEFF', '"');
                     if (h == "合约代码") codeIdx = i;
                     else if (h == "今收盘") closeIdx = i;
+                    else if (h == "前结算") prevSettleIdx = i;
                 }
                 if (codeIdx < 0 || closeIdx < 0) return result;
+                int maxReqIdx = Math.Max(codeIdx, closeIdx);
                 for (int i = 1; i < lines.Length; i++)
                 {
                     string[] cols = lines[i].Split(',');
-                    if (cols.Length <= Math.Max(codeIdx, closeIdx)) continue;
+                    if (cols.Length <= maxReqIdx) continue;
                     string code = cols[codeIdx].Trim().Trim('"');
                     if (!ContractRegex.IsMatch(code)) continue;
-                    result[code] = Formatting.ParsePositive(cols[closeIdx].Trim().Trim('"'));
+                    double? close = Formatting.ParsePositive(cols[closeIdx].Trim().Trim('"'));
+                    double? prevSettle = (prevSettleIdx >= 0 && cols.Length > prevSettleIdx)
+                        ? Formatting.ParsePositive(cols[prevSettleIdx].Trim().Trim('"'))
+                        : null;
+                    result[code] = Tuple.Create(close, prevSettle);
                 }
             }
             catch
@@ -615,40 +765,166 @@ namespace BasisWidget
             return true;
         }
 
-        private static bool Remember(Dictionary<string, SavedQuote> store, string key, SavedQuote value)
+        internal static bool IsConfirmedRow(SavedQuote q, string mode, DateTime day)
         {
+            return q != null
+                && q.ChangeBasisVersion >= PrevSettleChangeBasisVersion
+                && q.Change.HasValue
+                && q.ChangePct.HasValue
+                && IsConfirmed(q, mode, day);
+        }
+
+        internal static bool Remember(Dictionary<string, SavedQuote> store, string key, SavedQuote value)
+        {
+            if (value == null) return false;
             SavedQuote old;
             if (store.TryGetValue(key, out old) && old != null)
             {
-                bool sameDay = old.TimeIso.Length >= 10 && value.TimeIso.Length >= 10
-                    && old.TimeIso.Substring(0, 10) == value.TimeIso.Substring(0, 10);
-                if (sameDay && old.Kind == "收盘" && value.Kind != "收盘") return false;
+                string oldIso = old.TimeIso ?? "";
+                string valIso = value.TimeIso ?? "";
+                string oldDay = oldIso.Length >= 10 ? oldIso.Substring(0, 10) : "";
+                string valDay = valIso.Length >= 10 ? valIso.Substring(0, 10) : "";
+                if (oldDay.Length == 10 && valDay.Length == 10 && string.CompareOrdinal(valDay, oldDay) < 0)
+                    return false;
+
+                bool sameDay = (oldDay.Length == 10 && valDay == oldDay);
+                if (sameDay && old.Kind == "收盘" && value.Kind != "收盘")
+                    return false;
+                if (sameDay && old.Kind == "收盘" && old.ConfirmedClose
+                    && old.ChangeBasisVersion >= PrevSettleChangeBasisVersion
+                    && value.ChangeBasisVersion < old.ChangeBasisVersion)
+                    return false;
+
                 if (!(sameDay && value.Kind == "收盘"))
                 {
-                    if (string.CompareOrdinal(value.TimeIso, old.TimeIso) < 0) return false;
-                    if (value.Spot != null && old.Spot != null && string.CompareOrdinal(value.Spot.TimeIso, old.Spot.TimeIso) < 0)
+                    bool upgradingBasis = value.ChangeBasisVersion > old.ChangeBasisVersion;
+                    if (value.Spot != null && old.Spot != null
+                        && string.CompareOrdinal(value.Spot.TimeIso ?? "", old.Spot.TimeIso ?? "") < 0)
                         return false;
+
+                    if (string.CompareOrdinal(valIso, oldIso) < 0)
+                    {
+                        DateTime oldDt = old.ParsedTime();
+                        DateTime valDt = value.ParsedTime();
+                        double deltaSec = (oldDt - valDt).TotalSeconds;
+                        bool allowLunchUpgrade = upgradingBasis
+                            && sameDay
+                            && old.Kind == "午休"
+                            && value.Kind == "午休"
+                            && oldDt != DateTime.MinValue
+                            && valDt != DateTime.MinValue
+                            && valDt.TimeOfDay >= new TimeSpan(11, 29, 0)
+                            && deltaSec >= 0.0
+                            && deltaSec <= 60.0;
+                        if (!allowLunchUpgrade)
+                            return false;
+
+                        double? prevSettle = null;
+                        if (value.Previous.HasValue && !double.IsNaN(value.Previous.Value)
+                            && !double.IsInfinity(value.Previous.Value) && value.Previous.Value > 0)
+                        {
+                            prevSettle = value.Previous.Value;
+                        }
+                        else if (value.Change.HasValue && !double.IsNaN(value.Change.Value)
+                            && !double.IsInfinity(value.Change.Value))
+                        {
+                            double derived = value.Price - value.Change.Value;
+                            if (!double.IsNaN(derived) && !double.IsInfinity(derived) && derived > 0)
+                                prevSettle = Math.Round(derived, 4, MidpointRounding.AwayFromZero);
+                        }
+                        if (!prevSettle.HasValue)
+                            return false;
+
+                        double chg = old.Price - prevSettle.Value;
+                        double pct = chg / prevSettle.Value * 100.0;
+                        SavedQuote upgraded = new SavedQuote();
+                        upgraded.Price = old.Price;
+                        upgraded.Previous = Math.Round(prevSettle.Value, 4, MidpointRounding.AwayFromZero);
+                        upgraded.Change = Math.Round(chg, 2, MidpointRounding.AwayFromZero);
+                        upgraded.ChangePct = Math.Round(pct, 2, MidpointRounding.AwayFromZero);
+                        upgraded.TimeIso = old.TimeIso;
+                        upgraded.Source = old.Source;
+                        upgraded.Kind = old.Kind;
+                        upgraded.ConfirmedClose = old.ConfirmedClose;
+                        upgraded.SessionIso = old.SessionIso;
+                        upgraded.TradeDate = old.TradeDate;
+                        upgraded.DayClose = old.DayClose;
+                        upgraded.Spot = old.Spot;
+                        upgraded.ChangeBasisVersion = value.ChangeBasisVersion;
+                        store[key] = upgraded;
+                        return true;
+                    }
                 }
             }
             store[key] = value;
             return true;
         }
 
+        private static List<string> NormalizeActiveProducts(IList<string> activeProducts)
+        {
+            List<string> result = new List<string>();
+            if (activeProducts == null || activeProducts.Count == 0)
+                return result;
+            HashSet<string> picked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < activeProducts.Count; i++)
+            {
+                string s = activeProducts[i];
+                if (!string.IsNullOrWhiteSpace(s))
+                    picked.Add(s.Trim().ToUpperInvariant());
+            }
+            for (int i = 0; i < BasisCatalog.IndexSymbols.Length; i++)
+            {
+                if (picked.Contains(BasisCatalog.IndexSymbols[i]))
+                    result.Add(BasisCatalog.IndexSymbols[i]);
+            }
+            return result;
+        }
+
         public BasisSnapshotView Snapshot(bool manual)
+        {
+            return Snapshot(manual, BasisCatalog.IndexSymbols);
+        }
+
+        public BasisSnapshotView Snapshot(bool manual, IList<string> activeProducts)
         {
             lock (_lock)
             {
-                EnsureLoaded();
+                int curVer = Thread.VolatileRead(ref _viewVersion);
+                if (curVer != _appliedViewVersion)
+                {
+                    _appliedViewVersion = curVer;
+                    _lastView = null;
+                    _lastKey = "";
+                    _lastFetchTick = -999999;
+                }
+
                 DateTime now = MarketCalendar.NowShanghai();
                 string mode;
                 DateTime day;
                 double waitSec;
                 ComputeSession(now, out mode, out day, out waitSec);
 
+                List<string> products = NormalizeActiveProducts(activeProducts);
+                if (products.Count == 0)
+                {
+                    _lastKey = "";
+                    _lastView = null;
+                    BasisSnapshotView empty = new BasisSnapshotView();
+                    empty.TradeDate = day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    empty.Mode = mode;
+                    empty.IsLive = false;
+                    empty.HasError = false;
+                    empty.NextRefreshMs = 60000;
+                    return empty;
+                }
+
+                EnsureLoaded();
+
                 bool waitingClose = (mode == "收盘" && day.Date == now.Date && now.TimeOfDay < CloseConfirmTime);
                 bool waitingLunch = (mode == "午休" && day.Date == now.Date && now.TimeOfDay < LunchConfirmTime);
-                string key = string.Format(CultureInfo.InvariantCulture, "{0}|{1:yyyy-MM-dd}|{2}|{3}|{4}",
-                    mode, day, now.TimeOfDay >= ResumeTime, waitingClose, waitingLunch);
+                string activeSig = string.Join(",", products);
+                string key = string.Format(CultureInfo.InvariantCulture, "{0}|{1:yyyy-MM-dd}|{2}|{3}|{4}|{5}",
+                    mode, day, now.TimeOfDay >= ResumeTime, waitingClose, waitingLunch, activeSig);
                 if (key != _lastKey) _lunchAttempts = 0;
 
                 long nowTick = MonotonicClock.ElapsedMs;
@@ -657,7 +933,7 @@ namespace BasisWidget
                 if (key != _lastKey || (due && (mode != "午休" || manual || _lunchAttempts < 3)))
                 {
                     _lastFetchTick = nowTick;
-                    _lastView = Build(now, mode, day);
+                    _lastView = Build(now, mode, day, products);
                     _lastKey = key;
                     SaveState();
                 }
@@ -679,22 +955,114 @@ namespace BasisWidget
             }
         }
 
-        private BasisSnapshotView Build(DateTime now, string mode, DateTime day)
+        internal static Dictionary<string, Quote> ResolveCloseFutures(
+            List<string> missingContracts,
+            Dictionary<string, Quote> sinaQuotes,
+            Func<Dictionary<string, Tuple<double?, double?>>> fetchCffex,
+            DateTime closeStamp)
         {
-            Dictionary<string, Tuple<string, bool>> contracts = ResolveContracts(day);
-            string[] products = new string[] { "IC", "IM" };
-            Dictionary<string, string> prodSymbol = new Dictionary<string, string> { { "IC", "sh000905" }, { "IM", "sh000852" } };
-            Dictionary<string, string> prodName = new Dictionary<string, string> { { "IC", "中证500" }, { "IM", "中证1000" } };
+            return ResolveCloseFutures(missingContracts, sinaQuotes, fetchCffex, closeStamp, null);
+        }
+
+        internal static Dictionary<string, Quote> ResolveCloseFutures(
+            List<string> missingContracts,
+            Dictionary<string, Quote> sinaQuotes,
+            Func<Dictionary<string, Tuple<double?, double?>>> fetchCffex,
+            DateTime closeStamp,
+            Dictionary<string, SavedQuote> cachedRows)
+        {
+            Dictionary<string, Quote> futCloses = new Dictionary<string, Quote>();
+            Dictionary<string, Quote> sinaPartialCloses = new Dictionary<string, Quote>();
+            if (missingContracts == null || missingContracts.Count == 0)
+                return futCloses;
+
+            string closeIso = Formatting.FormatTimestamp(closeStamp);
+            HashSet<string> missingSet = new HashSet<string>(missingContracts);
+            if (sinaQuotes != null)
+            {
+                foreach (KeyValuePair<string, Quote> kv in sinaQuotes)
+                {
+                    if (!missingSet.Contains(kv.Key)) continue;
+                    if (kv.Value != null && kv.Value.Stamp == closeStamp)
+                    {
+                        if (kv.Value.Previous.HasValue)
+                        {
+                            Quote q = Quote.Create(kv.Value.Price, kv.Value.Previous, closeStamp, "新浪收盘快照");
+                            if (q != null) futCloses[kv.Key] = q;
+                        }
+                        else
+                        {
+                            Quote q = Quote.Create(kv.Value.Price, null, closeStamp, "新浪收盘快照");
+                            if (q != null) sinaPartialCloses[kv.Key] = q;
+                        }
+                    }
+                }
+            }
+
+            List<string> stillMissing = missingContracts.Where(delegate(string c) { return !futCloses.ContainsKey(c); }).ToList();
+            if (stillMissing.Count > 0 && fetchCffex != null)
+            {
+                Dictionary<string, Tuple<double?, double?>> curCffex = fetchCffex();
+                if (curCffex != null)
+                {
+                    for (int i = 0; i < stillMissing.Count; i++)
+                    {
+                        string c = stillMissing[i];
+                        Tuple<double?, double?> row;
+                        if (!curCffex.TryGetValue(c, out row) || row == null) continue;
+                        Quote q = row.Item1.HasValue
+                            ? Quote.Create(row.Item1, row.Item2, closeStamp, "中金所日行情")
+                            : null;
+                        if (q == null && !row.Item1.HasValue && row.Item2.HasValue)
+                        {
+                            SavedQuote cached;
+                            if (sinaPartialCloses.ContainsKey(c))
+                            {
+                                q = Quote.Create(sinaPartialCloses[c].Price, row.Item2, closeStamp, "新浪收盘快照");
+                            }
+                            else if (cachedRows != null && cachedRows.TryGetValue(c, out cached)
+                                && cached != null && cached.Kind == "收盘" && cached.TimeIso == closeIso && cached.Price > 0)
+                            {
+                                q = Quote.Create(
+                                    cached.Price,
+                                    row.Item2,
+                                    closeStamp,
+                                    string.IsNullOrEmpty(cached.Source) ? "新浪收盘快照" : cached.Source);
+                            }
+                        }
+                        if (q != null) futCloses[c] = q;
+                    }
+                }
+            }
+
+            foreach (KeyValuePair<string, Quote> kv in sinaPartialCloses)
+            {
+                if (!futCloses.ContainsKey(kv.Key))
+                    futCloses[kv.Key] = kv.Value;
+            }
+            return futCloses;
+        }
+
+        private BasisSnapshotView Build(DateTime now, string mode, DateTime day, List<string> products)
+        {
+            Dictionary<string, Tuple<string, bool>> allContracts = ResolveContracts(day);
+            HashSet<string> activeSet = new HashSet<string>(products);
+            Dictionary<string, Tuple<string, bool>> contracts = new Dictionary<string, Tuple<string, bool>>();
+            foreach (KeyValuePair<string, Tuple<string, bool>> kv in allContracts)
+            {
+                if (kv.Key.Length >= 2 && activeSet.Contains(kv.Key.Substring(0, 2)))
+                    contracts[kv.Key] = kv.Value;
+            }
 
             List<string> missingContracts = new List<string>();
             foreach (string c in contracts.Keys)
             {
                 SavedQuote existing;
-                if (!_state.Rows.TryGetValue(c, out existing) || !IsConfirmed(existing, mode, day))
+                if (!_state.Rows.TryGetValue(c, out existing) || !IsConfirmedRow(existing, mode, day))
                     missingContracts.Add(c);
             }
             List<string> missingSpotProds = new List<string>();
-            for (int i = 0; i < products.Length; i++)
+            for (int i = 0; i < products.Count; i++)
             {
                 SavedQuote existing;
                 if (!_state.Spots.TryGetValue(products[i], out existing) || !IsConfirmed(existing, mode, day))
@@ -712,40 +1080,34 @@ namespace BasisWidget
                     DateTime prevDay = MarketCalendar.AdjacentTradingDay(day, -1);
                     DateTime closeStamp = day.Date.Add(CloseTime);
 
-                    Task<Dictionary<string, Quote>> sinaTask = Task.Run(delegate { return FetchSina(missingContracts); });
-                    Task<Quote> icSpotTask = missingSpotProds.Contains("IC")
-                        ? Task.Run(delegate { return FetchIndexClose("sh000905", day, prevDay, now); })
-                        : Task.FromResult<Quote>(null);
-                    Task<Quote> imSpotTask = missingSpotProds.Contains("IM")
-                        ? Task.Run(delegate { return FetchIndexClose("sh000852", day, prevDay, now); })
-                        : Task.FromResult<Quote>(null);
-                    Task.WaitAll(sinaTask, icSpotTask, imSpotTask);
+                    List<Task> waitList = new List<Task>();
+                    Task<Dictionary<string, Quote>> sinaTask = missingContracts.Count > 0
+                        ? Task.Run(delegate { return FetchSina(missingContracts); })
+                        : Task.FromResult(new Dictionary<string, Quote>());
+                    waitList.Add(sinaTask);
 
-                    if (icSpotTask.Result != null) freshSpots["IC"] = icSpotTask.Result;
-                    if (imSpotTask.Result != null) freshSpots["IM"] = imSpotTask.Result;
+                    Dictionary<string, Task<Quote>> spotTasks = new Dictionary<string, Task<Quote>>();
+                    for (int i = 0; i < missingSpotProds.Count; i++)
+                    {
+                        string prod = missingSpotProds[i];
+                        string sym = ProductSpotSymbols[prod];
+                        Task<Quote> st = Task.Run(delegate { return FetchIndexClose(sym, day, prevDay, now); });
+                        spotTasks[prod] = st;
+                        waitList.Add(st);
+                    }
+                    Task.WaitAll(waitList.ToArray());
 
-                    Dictionary<string, Quote> futCloses = new Dictionary<string, Quote>();
-                    foreach (KeyValuePair<string, Quote> kv in sinaTask.Result)
+                    foreach (KeyValuePair<string, Task<Quote>> kv in spotTasks)
                     {
-                        if (kv.Value != null && kv.Value.Stamp == closeStamp)
-                        {
-                            futCloses[kv.Key] = Quote.Create(kv.Value.Price, kv.Value.Previous, closeStamp, "新浪收盘快照");
-                        }
+                        if (kv.Value.Result != null) freshSpots[kv.Key] = kv.Value.Result;
                     }
-                    List<string> stillMissing = missingContracts.Where(delegate(string c) { return !futCloses.ContainsKey(c); }).ToList();
-                    if (stillMissing.Count > 0)
-                    {
-                        Dictionary<string, double?> curCffex = FetchCffexCloses(day);
-                        Dictionary<string, double?> prevCffex = FetchCffexCloses(prevDay);
-                        for (int i = 0; i < stillMissing.Count; i++)
-                        {
-                            string c = stillMissing[i];
-                            double? p = curCffex.ContainsKey(c) ? curCffex[c] : null;
-                            double? pr = prevCffex.ContainsKey(c) ? prevCffex[c] : null;
-                            Quote q = Quote.Create(p, pr, closeStamp, "中金所日行情");
-                            if (q != null) futCloses[c] = q;
-                        }
-                    }
+
+                    Dictionary<string, Quote> futCloses = ResolveCloseFutures(
+                        missingContracts,
+                        sinaTask.Result,
+                        delegate { return FetchCffexCloses(day); },
+                        closeStamp,
+                        _state.Rows);
 
                     for (int i = 0; i < missingContracts.Count; i++)
                     {
@@ -766,33 +1128,45 @@ namespace BasisWidget
                 && (mode != "午休" || now.TimeOfDay >= LunchConfirmTime)))
             {
                 if (mode == "午休") _lunchAttempts++;
-                string[] spotSyms = new string[] { "sh000905", "sh000852" };
+                string[] spotSyms = new string[products.Count];
+                for (int i = 0; i < products.Count; i++)
+                    spotSyms[i] = ProductSpotSymbols[products[i]];
                 List<string> sinaList = new List<string>(spotSyms);
                 sinaList.AddRange(contracts.Keys);
 
+                List<Task> waitList = new List<Task>();
                 Task<Dictionary<string, Quote>> tcTask = Task.Run(delegate { return FetchTencent(spotSyms); });
                 Task<Dictionary<string, Quote>> snTask = Task.Run(delegate { return FetchSina(sinaList); });
-                Task<Quote> lunchIcTask = mode == "午休"
-                    ? Task.Run(delegate { return FetchLunchIndex("sh000905", now.Date); })
-                    : Task.FromResult<Quote>(null);
-                Task<Quote> lunchImTask = mode == "午休"
-                    ? Task.Run(delegate { return FetchLunchIndex("sh000852", now.Date); })
-                    : Task.FromResult<Quote>(null);
-                Task.WaitAll(tcTask, snTask, lunchIcTask, lunchImTask);
+                waitList.Add(tcTask);
+                waitList.Add(snTask);
+
+                Dictionary<string, Task<Quote>> lunchTasks = new Dictionary<string, Task<Quote>>();
+                if (mode == "午休")
+                {
+                    for (int i = 0; i < products.Count; i++)
+                    {
+                        string prod = products[i];
+                        string sym = ProductSpotSymbols[prod];
+                        Task<Quote> lt = Task.Run(delegate { return FetchLunchIndex(sym, now.Date); });
+                        lunchTasks[prod] = lt;
+                        waitList.Add(lt);
+                    }
+                }
+                Task.WaitAll(waitList.ToArray());
 
                 Dictionary<string, Quote> tc = tcTask.Result;
                 Dictionary<string, Quote> sn = snTask.Result;
                 DateTime checkNow = MarketCalendar.NowShanghai();
 
                 Dictionary<string, List<Quote>> spotCandidates = new Dictionary<string, List<Quote>>();
-                for (int i = 0; i < products.Length; i++)
+                for (int i = 0; i < products.Count; i++)
                 {
                     string p = products[i];
-                    string sym = prodSymbol[p];
+                    string sym = ProductSpotSymbols[p];
                     List<Quote> cands = new List<Quote>();
-                    if (mode == "午休")
+                    if (mode == "午休" && lunchTasks.ContainsKey(p))
                     {
-                        Quote lq = (p == "IC") ? lunchIcTask.Result : lunchImTask.Result;
+                        Quote lq = lunchTasks[p].Result;
                         if (IsFresh(lq, checkNow, mode, false)) cands.Add(lq);
                     }
                     if (tc.ContainsKey(sym) && IsFresh(tc[sym], checkNow, mode, false)) cands.Add(tc[sym]);
@@ -834,7 +1208,7 @@ namespace BasisWidget
             view.Mode = mode;
             view.IsLive = (mode == "盘中");
 
-            for (int pIdx = 0; pIdx < products.Length; pIdx++)
+            for (int pIdx = 0; pIdx < products.Count; pIdx++)
             {
                 string product = products[pIdx];
                 bool spotAccepted = false;
@@ -843,9 +1217,10 @@ namespace BasisWidget
 
                 SavedQuote spotSaved = _state.Spots.ContainsKey(product) ? _state.Spots[product] : null;
                 TableGroup group = new TableGroup();
-                group.Name = prodName[product];
+                group.Name = ProductDisplayNames[product];
                 group.Code = product;
                 ApplyHeaderDisplay(group, spotSaved, spotAccepted, mode, day);
+                if (group.StatusWarn) view.HasError = true;
 
                 List<string> sortedCodes = contracts.Keys.Where(delegate(string c) { return c.StartsWith(product); }).OrderBy(delegate(string c) { return c; }).ToList();
                 for (int rIdx = 0; rIdx < sortedCodes.Count; rIdx++)
@@ -856,7 +1231,9 @@ namespace BasisWidget
                     if (freshPairs.ContainsKey(code))
                     {
                         Tuple<SavedQuote, Quote> pair = freshPairs[code];
-                        SavedQuote cand = SavedQuote.FromQuote(pair.Item2, mode, mode == "收盘");
+                        bool hasPrevSettleChange = pair.Item2 != null && pair.Item2.Change.HasValue && pair.Item2.ChangePct.HasValue;
+                        SavedQuote cand = SavedQuote.FromQuote(pair.Item2, mode, mode == "收盘" && hasPrevSettleChange);
+                        cand.ChangeBasisVersion = (cand.Change.HasValue && cand.ChangePct.HasValue) ? PrevSettleChangeBasisVersion : 0;
                         cand.Spot = pair.Item1;
                         accepted = Remember(_state.Rows, code, cand);
                     }
@@ -909,7 +1286,7 @@ namespace BasisWidget
                 Formatting.FormatNumber(q.Change, 2, true, ""), q.Source, q.TimeIso);
         }
 
-        private static TableRowItem BuildIndexRow(string code, bool isNear, string expiryStr, bool estimated,
+        internal static TableRowItem BuildIndexRow(string code, bool isNear, string expiryStr, bool estimated,
             SavedQuote q, bool current, string mode, DateTime day)
         {
             TableRowItem item = new TableRowItem();
@@ -930,13 +1307,15 @@ namespace BasisWidget
                 return item;
             }
 
-            bool valid = (mode == "收盘" || mode == "午休") && IsConfirmed(q, mode, day);
+            bool valid = (mode == "收盘" || mode == "午休") && IsConfirmedRow(q, mode, day);
             bool stale = !(valid || current);
             bool pendingClose = (mode == "收盘" && !valid);
+            double? displayChange = q.ChangeBasisVersion >= PrevSettleChangeBasisVersion ? q.Change : null;
+            double? displayChangePct = q.ChangeBasisVersion >= PrevSettleChangeBasisVersion ? q.ChangePct : null;
 
             item.PriceText = Formatting.FormatNumber(q.Price, 1, false, "");
-            item.ChangePctText = Formatting.FormatNumber(q.ChangePct, 2, true, "%");
-            item.ChangePctValue = q.ChangePct;
+            item.ChangePctText = Formatting.FormatNumber(displayChangePct, 2, true, "%");
+            item.ChangePctValue = displayChangePct;
             item.ShowWarnDot = stale || pendingClose;
 
             int? days = null;
@@ -962,7 +1341,7 @@ namespace BasisWidget
             List<string> tips = new List<string>();
             if (stale) tips.Add(pendingClose ? "上次有效 · 待收盘" : "上次有效");
             else if (pendingClose) tips.Add("待收盘");
-            tips.Add("涨跌额 " + Formatting.FormatNumber(q.Change, 2, true, ""));
+            tips.Add("涨跌额 " + Formatting.FormatNumber(displayChange, 2, true, ""));
             tips.Add(q.Source + " · " + q.TimeIso);
             if (q.Spot != null)
                 tips.Add(string.Format("配对现货 {0} · {1} · {2}", Formatting.FormatNumber(q.Spot.Price, 2, false, ""), q.Spot.Source, q.Spot.TimeIso));
@@ -972,11 +1351,47 @@ namespace BasisWidget
         }
     }
 
-    public sealed class IronBasisEngine
+    public sealed class DceCommoditySpec
     {
-        private static readonly Regex SinaIronRegex = new Regex(@"hq_str_nf_(I\d{4})=""([^""]*)""", RegexOptions.Compiled);
-        private static readonly Regex IronCodeRegex = new Regex(@"^I\d{2}(0[1-9]|1[012])$", RegexOptions.Compiled);
+        public readonly string Symbol;
+        public readonly string DisplayName;
+        public readonly string SinaNamePrefix;
+        public readonly int ExpectedListedCount;
+        public readonly int PriceDigits;
+        public readonly int ChangeDigits;
+        public readonly string CacheFileName;
 
+        public static readonly DceCommoditySpec Iron = new DceCommoditySpec(
+            "I", "铁矿石", "铁矿石", 12, 1, 2, "iron_basis_native.json");
+
+        public static readonly DceCommoditySpec Meal = new DceCommoditySpec(
+            "M", "豆粕", "豆粕", 8, 0, 0, "meal_basis_native.json");
+
+        public DceCommoditySpec(string symbol, string displayName, string sinaNamePrefix,
+            int expectedListedCount, int priceDigits, int changeDigits, string cacheFileName)
+        {
+            Symbol = symbol;
+            DisplayName = displayName;
+            SinaNamePrefix = sinaNamePrefix;
+            ExpectedListedCount = expectedListedCount;
+            PriceDigits = priceDigits;
+            ChangeDigits = changeDigits;
+            CacheFileName = cacheFileName;
+        }
+    }
+
+    public sealed class DceSnapshotResult
+    {
+        public TableGroup Group;
+        public string TradeDate;
+        public string Mode;
+        public int NextRefreshMs;
+        public bool IsLive;
+        public bool HasError;
+    }
+
+    public sealed class DceBasisEngine
+    {
         private static readonly Tuple<TimeSpan, TimeSpan>[] DaySessions = new Tuple<TimeSpan, TimeSpan>[]
         {
             Tuple.Create(new TimeSpan(9, 0, 0), new TimeSpan(10, 15, 0)),
@@ -986,7 +1401,7 @@ namespace BasisWidget
         private static readonly TimeSpan NightOpen = new TimeSpan(21, 0, 0);
         private static readonly TimeSpan NightClose = new TimeSpan(23, 0, 0);
 
-        private sealed class IronSession
+        private sealed class DceSession
         {
             public string Mode;
             public DateTime TradeDay;
@@ -996,8 +1411,11 @@ namespace BasisWidget
         }
 
         private readonly object _lock = new object();
+        private readonly DceCommoditySpec _spec;
         private readonly string _cachePath;
-        private IronCacheState _state;
+        private readonly Regex _sinaRegex;
+        private readonly Regex _codeRegex;
+        private DceCacheState _state;
         private long _lastFetchTick = -999999;
         private long _lastCloseRetryTick = -999999;
         private long _lastListCheckTick = -999999;
@@ -1005,10 +1423,22 @@ namespace BasisWidget
         private string _finalizedRecessKey = "";
         private HashSet<string> _currentPairs = new HashSet<string>();
         private string _currentBase = null;
+        private int _viewVersion = 0;
+        private int _appliedViewVersion = 0;
 
-        public IronBasisEngine(string cachePath)
+        public DceBasisEngine(DceCommoditySpec spec, string cachePath)
         {
+            if (spec == null) throw new ArgumentNullException("spec");
+            _spec = spec;
             _cachePath = cachePath;
+            string escapedSym = Regex.Escape(_spec.Symbol);
+            _sinaRegex = new Regex(@"hq_str_nf_(" + escapedSym + @"\d{4})=""([^""]*)""", RegexOptions.Compiled);
+            _codeRegex = new Regex(@"^" + escapedSym + @"\d{2}(0[1-9]|1[012])$", RegexOptions.Compiled);
+        }
+
+        public void InvalidateView()
+        {
+            Interlocked.Increment(ref _viewVersion);
         }
 
         private void EnsureLoaded()
@@ -1019,16 +1449,16 @@ namespace BasisWidget
                 if (File.Exists(_cachePath))
                 {
                     JavaScriptSerializer ser = new JavaScriptSerializer();
-                    _state = ser.Deserialize<IronCacheState>(File.ReadAllText(_cachePath, Encoding.UTF8));
+                    _state = ser.Deserialize<DceCacheState>(File.ReadAllText(_cachePath, Encoding.UTF8));
                 }
             }
             catch
             {
                 _state = null;
             }
-            if (_state == null) _state = new IronCacheState();
+            if (_state == null) _state = new DceCacheState();
             if (_state.Listed == null) _state.Listed = new List<string>();
-            if (_state.Rows == null) _state.Rows = new Dictionary<string, IronPairCache>();
+            if (_state.Rows == null) _state.Rows = new Dictionary<string, DcePairCache>();
         }
 
         private void SaveState()
@@ -1047,7 +1477,7 @@ namespace BasisWidget
             }
         }
 
-        private static IronSession ComputeSession(DateTime now)
+        private static DceSession ComputeSession(DateTime now)
         {
             DateTime day = now.Date;
             DateTime following = MarketCalendar.AdjacentTradingDay(day, 1);
@@ -1062,8 +1492,8 @@ namespace BasisWidget
                     {
                         DateTime previous = MarketCalendar.AdjacentTradingDay(day, -1);
                         if (beforeModes[i] == "收盘" && MarketCalendar.NightEnabled(previous))
-                            return new IronSession { Mode = "夜盘休市", TradeDay = day, ContractDay = day, Start = null, End = segStart };
-                        return new IronSession
+                            return new DceSession { Mode = "夜盘休市", TradeDay = day, ContractDay = day, Start = null, End = segStart };
+                        return new DceSession
                         {
                             Mode = beforeModes[i],
                             TradeDay = beforeModes[i] == "收盘" ? previous : day,
@@ -1073,27 +1503,27 @@ namespace BasisWidget
                         };
                     }
                     if (now < segEnd)
-                        return new IronSession { Mode = "日盘", TradeDay = day, ContractDay = day, Start = segStart, End = segEnd };
+                        return new DceSession { Mode = "日盘", TradeDay = day, ContractDay = day, Start = segStart, End = segEnd };
                 }
                 if (MarketCalendar.NightEnabled(day))
                 {
                     DateTime nOpen = day.Add(NightOpen);
                     DateTime nClose = day.Add(NightClose);
                     if (now < nOpen)
-                        return new IronSession { Mode = "日盘收盘", TradeDay = day, ContractDay = following, Start = null, End = nOpen };
+                        return new DceSession { Mode = "日盘收盘", TradeDay = day, ContractDay = following, Start = null, End = nOpen };
                     if (now < nClose)
-                        return new IronSession { Mode = "夜盘", TradeDay = following, ContractDay = following, Start = nOpen, End = nClose };
-                    return new IronSession { Mode = "夜盘休市", TradeDay = following, ContractDay = following, Start = null, End = following.Add(DaySessions[0].Item1) };
+                        return new DceSession { Mode = "夜盘", TradeDay = following, ContractDay = following, Start = nOpen, End = nClose };
+                    return new DceSession { Mode = "夜盘休市", TradeDay = following, ContractDay = following, Start = null, End = following.Add(DaySessions[0].Item1) };
                 }
-                return new IronSession { Mode = "日盘收盘", TradeDay = day, ContractDay = following, Start = null, End = following.Add(DaySessions[0].Item1) };
+                return new DceSession { Mode = "日盘收盘", TradeDay = day, ContractDay = following, Start = null, End = following.Add(DaySessions[0].Item1) };
             }
             DateTime prevDay = MarketCalendar.AdjacentTradingDay(day, -1);
             if (MarketCalendar.NightEnabled(prevDay))
-                return new IronSession { Mode = "夜盘休市", TradeDay = following, ContractDay = following, Start = null, End = following.Add(DaySessions[0].Item1) };
-            return new IronSession { Mode = "休市", TradeDay = prevDay, ContractDay = following, Start = null, End = following.Add(DaySessions[0].Item1) };
+                return new DceSession { Mode = "夜盘休市", TradeDay = following, ContractDay = following, Start = null, End = following.Add(DaySessions[0].Item1) };
+            return new DceSession { Mode = "休市", TradeDay = prevDay, ContractDay = following, Start = null, End = following.Add(DaySessions[0].Item1) };
         }
 
-        private static Tuple<DateTime, DateTime> LastSessionWindow(IronSession s)
+        private static Tuple<DateTime, DateTime> LastSessionWindow(DceSession s)
         {
             if (s.Mode == "夜盘休市")
             {
@@ -1106,7 +1536,7 @@ namespace BasisWidget
             return Tuple.Create(s.TradeDay.Add(DaySessions[idx].Item1), s.TradeDay.Add(DaySessions[idx].Item2));
         }
 
-        private static Dictionary<string, Quote> FetchSinaIron(IEnumerable<string> codes, IronSession sess)
+        private Dictionary<string, Quote> FetchSina(IEnumerable<string> codes, DceSession sess)
         {
             Dictionary<string, Quote> result = new Dictionary<string, Quote>();
             try
@@ -1116,12 +1546,12 @@ namespace BasisWidget
                 HashSet<string> wanted = new HashSet<string>(codeList);
                 string url = "https://hq.sinajs.cn/list=" + string.Join(",", codeList.Select(delegate(string c) { return "nf_" + c; }));
                 string text = QuoteHttp.GetGb18030(url, true);
-                foreach (Match m in SinaIronRegex.Matches(text))
+                foreach (Match m in _sinaRegex.Matches(text))
                 {
                     string code = m.Groups[1].Value;
                     if (!wanted.Contains(code)) continue;
                     string[] f = m.Groups[2].Value.Split(',');
-                    if (f.Length < 18 || f[0] != ("铁矿石" + code.Substring(1))) continue;
+                    if (f.Length < 18 || f[0] != (_spec.SinaNamePrefix + code.Substring(_spec.Symbol.Length))) continue;
                     DateTime d;
                     DateTime t;
                     if (!DateTime.TryParseExact(f[17], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out d)) continue;
@@ -1139,7 +1569,7 @@ namespace BasisWidget
             return result;
         }
 
-        private static Tuple<Dictionary<string, Quote>, bool> FetchEastMoneyIron()
+        private Tuple<Dictionary<string, Quote>, bool> FetchEastMoney()
         {
             Dictionary<string, Quote> listing = new Dictionary<string, Quote>();
             bool complete = false;
@@ -1156,7 +1586,7 @@ namespace BasisWidget
                     if (row == null) continue;
                     string code = row.ContainsKey("dm") && row["dm"] != null ? row["dm"].ToString().ToUpperInvariant() : "";
                     string uid = row.ContainsKey("uid") && row["uid"] != null ? row["uid"].ToString() : "";
-                    if (!IronCodeRegex.IsMatch(code) || uid != ("DCE|" + code.ToLowerInvariant())) continue;
+                    if (!_codeRegex.IsMatch(code) || uid != ("DCE|" + code.ToLowerInvariant())) continue;
                     long utime;
                     DateTime t;
                     if (!row.ContainsKey("utime") || !long.TryParse(Convert.ToString(row["utime"], CultureInfo.InvariantCulture), out utime))
@@ -1174,7 +1604,7 @@ namespace BasisWidget
                     listing[code] = Quote.Create(p, prev, stamp, "东方财富");
                 }
                 int total = data.ContainsKey("total") ? Convert.ToInt32(data["total"], CultureInfo.InvariantCulture) : -1;
-                complete = (total == rows.Length && listing.Count == 12);
+                complete = (total == rows.Length && listing.Count == _spec.ExpectedListedCount);
             }
             catch
             {
@@ -1182,7 +1612,7 @@ namespace BasisWidget
             return Tuple.Create(listing, complete);
         }
 
-        private static Dictionary<string, Quote> FetchDayCloses(IEnumerable<string> codes, DateTime closeStamp)
+        private Dictionary<string, Quote> FetchDayCloses(IEnumerable<string> codes, DateTime closeStamp)
         {
             Dictionary<string, Quote> result = new Dictionary<string, Quote>();
             List<string> codeList = codes.ToList();
@@ -1193,12 +1623,12 @@ namespace BasisWidget
                 string url = "https://hq.sinajs.cn/list=" + string.Join(",", codeList.Select(delegate(string c) { return "nf_" + c; }));
                 string text = QuoteHttp.GetGb18030(url, true);
                 HashSet<string> wanted = new HashSet<string>(codeList);
-                foreach (Match m in SinaIronRegex.Matches(text))
+                foreach (Match m in _sinaRegex.Matches(text))
                 {
                     string code = m.Groups[1].Value;
                     if (!wanted.Contains(code)) continue;
                     string[] f = m.Groups[2].Value.Split(',');
-                    if (f.Length < 18 || f[0] != ("铁矿石" + code.Substring(1))) continue;
+                    if (f.Length < 18 || f[0] != (_spec.SinaNamePrefix + code.Substring(_spec.Symbol.Length))) continue;
                     DateTime d, t;
                     if (!DateTime.TryParseExact(f[17], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out d)) continue;
                     if (!DateTime.TryParseExact(f[1].PadLeft(6, '0'), "HHmmss", CultureInfo.InvariantCulture, DateTimeStyles.None, out t)) continue;
@@ -1261,7 +1691,7 @@ namespace BasisWidget
             return result;
         }
 
-        private static Dictionary<string, Quote> FilterValid(Dictionary<string, Quote> quotes, IEnumerable<string> codes, IronSession sess, DateTime anchor)
+        private static Dictionary<string, Quote> FilterValid(Dictionary<string, Quote> quotes, IEnumerable<string> codes, DceSession sess, DateTime anchor)
         {
             Dictionary<string, Quote> valid = new Dictionary<string, Quote>();
             if (!sess.Start.HasValue) return valid;
@@ -1299,7 +1729,7 @@ namespace BasisWidget
             return rows;
         }
 
-        private string ListingStatus(string code, IronSession sess)
+        private string ListingStatus(string code, DceSession sess)
         {
             if (_state.Listed.Contains(code)) return "已挂牌";
             if (_state.ListingDay == sess.TradeDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)) return "未挂牌";
@@ -1313,42 +1743,45 @@ namespace BasisWidget
             _state.Listed = set.OrderBy(delegate(string s) { return s; }).ToList();
         }
 
-        private bool IsRecess(IronSession s)
+        private static bool IsRecess(DceSession s)
         {
             return s.Mode == "盘中休市" || s.Mode == "午间休市" || s.Mode == "夜盘休市";
         }
 
-        private bool IsRecessColdEmpty(IronSession s)
+        private bool IsRecessColdEmpty(DceSession s)
         {
             return IsRecess(s) && _state.BaseQuote == null && _state.Rows.Count == 0;
         }
 
-        private bool NeedsRecessFinalize(IronSession s, string sessKey)
+        private bool NeedsRecessFinalize(DceSession s, string sessKey)
         {
             if (!IsRecess(s)) return false;
             if (IsRecessColdEmpty(s)) return true;
             return _finalizedRecessKey != sessKey;
         }
 
-        private List<string> DayCloseMissing(IronSession s, string[] codes)
+        private List<string> DayCloseMissing(DceSession s, string[] codes)
         {
             List<string> missing = new List<string>();
             if (s.Mode != "日盘收盘" && s.Mode != "收盘" && s.Mode != "休市") return missing;
-            string[] tradeCodes = MarketCalendar.IronContracts(s.TradeDay);
-            if (!codes.SequenceEqual(tradeCodes)) return missing;
+            if (codes == null || codes.Length == 0) return missing;
+
+            string[] tradeCodes = MarketCalendar.DceMainContracts(_spec.Symbol, s.TradeDay);
+            HashSet<string> tradeSet = new HashSet<string>(tradeCodes);
 
             string dayStr = s.TradeDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             string closeIso = Formatting.FormatTimestamp(LastSessionWindow(s).Item2);
             string baseCode = codes[0];
-            if (ListingStatus(baseCode, s) == "未挂牌") return missing;
+            if (!tradeSet.Contains(baseCode) || ListingStatus(baseCode, s) == "未挂牌") return missing;
 
             if (_state.BaseQuote == null || _state.BaseCode != baseCode || !_state.BaseQuote.DayClose
                 || _state.BaseQuote.TradeDate != dayStr || _state.BaseQuote.TimeIso != closeIso)
                 missing.Add(baseCode);
             for (int i = 1; i < codes.Length; i++)
             {
+                if (!tradeSet.Contains(codes[i])) continue;
                 string key = baseCode + "/" + codes[i];
-                IronPairCache pair;
+                DcePairCache pair;
                 bool pairValid = _state.Rows.TryGetValue(key, out pair)
                     && pair != null && pair.DayClose && pair.TradeDate == dayStr
                     && pair.Near != null && pair.Far != null
@@ -1359,14 +1792,45 @@ namespace BasisWidget
             return missing;
         }
 
-        public Tuple<TableGroup, int, bool> Snapshot(bool manual)
+        internal List<string> GetDayCloseMissingAt(DateTime now)
         {
             lock (_lock)
             {
                 EnsureLoaded();
+                DceSession sess = ComputeSession(now);
+                string[] codes = MarketCalendar.DceMainContracts(_spec.Symbol, sess.ContractDay);
+                return DayCloseMissing(sess, codes);
+            }
+        }
+
+        internal TableGroup BuildGroupAt(DateTime now)
+        {
+            lock (_lock)
+            {
+                EnsureLoaded();
+                DceSession sess = ComputeSession(now);
+                string[] codes = MarketCalendar.DceMainContracts(_spec.Symbol, sess.ContractDay);
+                return BuildGroup(sess, codes, now);
+            }
+        }
+
+        public DceSnapshotResult Snapshot(bool manual)
+        {
+            lock (_lock)
+            {
+                int curVer = Thread.VolatileRead(ref _viewVersion);
+                if (curVer != _appliedViewVersion)
+                {
+                    _appliedViewVersion = curVer;
+                    _activeSessionKey = "";
+                    _finalizedRecessKey = "";
+                    _lastCloseRetryTick = -999999;
+                }
+
+                EnsureLoaded();
                 DateTime now = MarketCalendar.NowShanghai();
-                IronSession sess = ComputeSession(now);
-                string[] codes = MarketCalendar.IronContracts(sess.ContractDay);
+                DceSession sess = ComputeSession(now);
+                string[] codes = MarketCalendar.DceMainContracts(_spec.Symbol, sess.ContractDay);
                 long nowTick = MonotonicClock.ElapsedMs;
                 string sessKey = sess.Mode + "|" + sess.TradeDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + "|"
                     + (sess.Start.HasValue ? Formatting.FormatTimestamp(sess.Start.Value) : "");
@@ -1408,8 +1872,8 @@ namespace BasisWidget
                 }
 
                 DateTime after = MarketCalendar.NowShanghai();
-                IronSession afterSess = ComputeSession(after);
-                string[] afterCodes = MarketCalendar.IronContracts(afterSess.ContractDay);
+                DceSession afterSess = ComputeSession(after);
+                string[] afterCodes = MarketCalendar.DceMainContracts(_spec.Symbol, afterSess.ContractDay);
                 string afterKey = afterSess.Mode + "|" + afterSess.TradeDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + "|"
                     + (afterSess.Start.HasValue ? Formatting.FormatTimestamp(afterSess.Start.Value) : "");
                 double wait = (afterSess.End - after).TotalSeconds;
@@ -1425,11 +1889,31 @@ namespace BasisWidget
 
                 TableGroup group = BuildGroup(afterSess, afterCodes, after);
                 bool live = afterSess.Start.HasValue;
-                return Tuple.Create(group, Math.Max(500, (int)Math.Round(wait * 1000.0)), live);
+                bool hasError = group.StatusWarn;
+                if (!hasError && group.Rows != null)
+                {
+                    for (int i = 0; i < group.Rows.Count; i++)
+                    {
+                        if (group.Rows[i].ShowWarnDot)
+                        {
+                            hasError = true;
+                            break;
+                        }
+                    }
+                }
+
+                DceSnapshotResult result = new DceSnapshotResult();
+                result.Group = group;
+                result.TradeDate = afterSess.TradeDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                result.Mode = afterSess.Mode;
+                result.NextRefreshMs = Math.Max(500, (int)Math.Round(wait * 1000.0));
+                result.IsLive = live;
+                result.HasError = hasError;
+                return result;
             }
         }
 
-        private void RefreshActive(IronSession sess, string[] codes)
+        private void RefreshActive(DceSession sess, string[] codes)
         {
             long started = MonotonicClock.ElapsedMs;
             Dictionary<string, Quote> backup = new Dictionary<string, Quote>();
@@ -1446,7 +1930,7 @@ namespace BasisWidget
             Dictionary<string, Quote> primary = new Dictionary<string, Quote>();
             if (targets.Count > 0)
             {
-                Dictionary<string, Quote> sinaRaw = FetchSinaIron(targets, sess);
+                Dictionary<string, Quote> sinaRaw = FetchSina(targets, sess);
                 primary = FilterValid(sinaRaw, targets, sess, MarketCalendar.NowShanghai());
                 if (primary.Count > 0) AddListed(primary.Keys);
             }
@@ -1483,24 +1967,24 @@ namespace BasisWidget
                 string key = baseCode + "/" + kv.Key;
                 SavedQuote nearSq = SavedQuote.FromQuote(kv.Value.Item1, sess.Mode, false);
                 SavedQuote farSq = SavedQuote.FromQuote(kv.Value.Item2, sess.Mode, false);
-                IronPairCache old;
-                if (_state.Rows.TryGetValue(key, out old) && old != null)
+                DcePairCache old;
+                if (_state.Rows.TryGetValue(key, out old) && old != null && old.Near != null && old.Far != null)
                 {
                     if (string.CompareOrdinal(nearSq.TimeIso, old.Near.TimeIso) < 0 || string.CompareOrdinal(farSq.TimeIso, old.Far.TimeIso) < 0)
                         continue;
                 }
                 _currentPairs.Add(key);
-                _state.Rows[key] = new IronPairCache { Near = nearSq, Far = farSq, SessionIso = sessIso, TradeDate = dayStr, DayClose = false };
+                _state.Rows[key] = new DcePairCache { Near = nearSq, Far = farSq, SessionIso = sessIso, TradeDate = dayStr, DayClose = false };
             }
         }
 
-        private Dictionary<string, Quote> QueryEastMoneyValid(IronSession sess, IEnumerable<string> codes, DateTime? fixedAnchor)
+        private Dictionary<string, Quote> QueryEastMoneyValid(DceSession sess, IEnumerable<string> codes, DateTime? fixedAnchor)
         {
-            Tuple<Dictionary<string, Quote>, bool> res = FetchEastMoneyIron();
+            Tuple<Dictionary<string, Quote>, bool> res = FetchEastMoney();
             Dictionary<string, Quote> all = res.Item1;
             if (all.Count > 0)
             {
-                string monthPrefix = string.Format(CultureInfo.InvariantCulture, "I{0:yyMM}", sess.TradeDay);
+                string monthPrefix = string.Format(CultureInfo.InvariantCulture, "{0}{1:yyMM}", _spec.Symbol, sess.TradeDay);
                 HashSet<string> merged = new HashSet<string>(_state.Listed);
                 foreach (string c in all.Keys) merged.Add(c);
                 _state.Listed = merged.Where(delegate(string c) { return string.CompareOrdinal(c, monthPrefix) >= 0; }).OrderBy(delegate(string s) { return s; }).ToList();
@@ -1513,7 +1997,7 @@ namespace BasisWidget
             return FilterValid(all, codes, sess, anchor);
         }
 
-        private void FillDayClose(IronSession sess, string[] codes, List<string> missing, DateTime start, DateTime close)
+        private void FillDayClose(DceSession sess, string[] codes, List<string> missing, DateTime start, DateTime close)
         {
             Dictionary<string, Quote> quotes = FetchDayCloses(missing, close);
             if (quotes.Count == 0) return;
@@ -1541,7 +2025,7 @@ namespace BasisWidget
                 if (!quotes.ContainsKey(c)) continue;
                 SavedQuote farSq = SavedQuote.FromQuote(quotes[c], "日盘收盘", true);
                 if (farSq.TimeIso != closeIso) continue;
-                _state.Rows[baseCode + "/" + c] = new IronPairCache
+                _state.Rows[baseCode + "/" + c] = new DcePairCache
                 {
                     Near = _state.BaseQuote,
                     Far = farSq,
@@ -1552,10 +2036,10 @@ namespace BasisWidget
             }
         }
 
-        private bool FillRecessCold(IronSession sess, string[] codes)
+        private bool FillRecessCold(DceSession sess, string[] codes)
         {
             Tuple<DateTime, DateTime> win = LastSessionWindow(sess);
-            IronSession lastSess = new IronSession
+            DceSession lastSess = new DceSession
             {
                 Mode = sess.Mode == "夜盘休市" ? "夜盘" : "日盘",
                 TradeDay = sess.TradeDay,
@@ -1563,7 +2047,7 @@ namespace BasisWidget
                 Start = win.Item1,
                 End = win.Item2
             };
-            Dictionary<string, Quote> primary = FilterValid(FetchSinaIron(codes, lastSess), codes, lastSess, win.Item2);
+            Dictionary<string, Quote> primary = FilterValid(FetchSina(codes, lastSess), codes, lastSess, win.Item2);
             Dictionary<string, Quote> backup = new Dictionary<string, Quote>();
             if (primary.Count < codes.Length)
                 backup = QueryEastMoneyValid(lastSess, codes, win.Item2);
@@ -1594,14 +2078,14 @@ namespace BasisWidget
                 string key = baseCode + "/" + kv.Key;
                 SavedQuote nearSq = SavedQuote.FromQuote(kv.Value.Item1, lastSess.Mode, false);
                 SavedQuote farSq = SavedQuote.FromQuote(kv.Value.Item2, lastSess.Mode, false);
-                IronPairCache old;
+                DcePairCache old;
                 if (_state.Rows.TryGetValue(key, out old) && old != null && old.Near != null && old.Far != null)
                 {
                     if (string.CompareOrdinal(nearSq.TimeIso, old.Near.TimeIso) < 0
                         || string.CompareOrdinal(farSq.TimeIso, old.Far.TimeIso) < 0)
                         continue;
                 }
-                _state.Rows[key] = new IronPairCache
+                _state.Rows[key] = new DcePairCache
                 {
                     Near = nearSq,
                     Far = farSq,
@@ -1613,7 +2097,7 @@ namespace BasisWidget
             return hasValid;
         }
 
-        private static bool IsValidCachedPair(IronPairCache pair)
+        private static bool IsValidCachedPair(DcePairCache pair)
         {
             if (pair == null || pair.Near == null || pair.Far == null) return false;
             if (!pair.DayClose) return true;
@@ -1622,7 +2106,7 @@ namespace BasisWidget
             return pair.Near.TimeIso == expectedClose && pair.Far.TimeIso == expectedClose;
         }
 
-        private TableGroup BuildGroup(IronSession sess, string[] codes, DateTime now)
+        private TableGroup BuildGroup(DceSession sess, string[] codes, DateTime now)
         {
             string baseCode = codes[0];
             bool baseEst;
@@ -1633,14 +2117,14 @@ namespace BasisWidget
             string dayStr = sess.TradeDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
             TableGroup group = new TableGroup();
-            group.Name = "铁矿石";
+            group.Name = _spec.DisplayName;
             group.Code = baseCode;
 
             if (_state.BaseQuote != null && _state.BaseCode == baseCode)
             {
                 bool fresh = IsSavedFresh(_state.BaseQuote.TradeDate, _state.BaseQuote.SessionIso, _state.BaseQuote.DayClose,
                     _state.BaseQuote.ParsedTime(), sess, startIso, dayStr, anchor, _currentBase == baseCode);
-                group.PriceText = Formatting.FormatNumber(_state.BaseQuote.Price, 1, false, "");
+                group.PriceText = Formatting.FormatNumber(_state.BaseQuote.Price, _spec.PriceDigits, false, "");
                 group.ChangePctText = Formatting.FormatNumber(_state.BaseQuote.ChangePct, 2, true, "%");
                 group.ChangePctValue = _state.BaseQuote.ChangePct;
                 group.StatusOrTimeText = fresh
@@ -1648,7 +2132,7 @@ namespace BasisWidget
                     : "上次有效";
                 group.StatusWarn = !fresh;
                 group.ToolTipText = string.Format("涨跌额 {0}\n{1} · {2}",
-                    Formatting.FormatNumber(_state.BaseQuote.Change, 2, true, ""), _state.BaseQuote.Source, _state.BaseQuote.TimeIso);
+                    Formatting.FormatNumber(_state.BaseQuote.Change, _spec.ChangeDigits, true, ""), _state.BaseQuote.Source, _state.BaseQuote.TimeIso);
             }
             else
             {
@@ -1677,7 +2161,7 @@ namespace BasisWidget
                 item.AnnualToolTip = estimated ? "交易日历尚未覆盖持仓截止日，跨期天数及年化贴水为预估" : "年化贴水";
 
                 string key = baseCode + "/" + code;
-                IronPairCache pair;
+                DcePairCache pair;
                 if (_state.Rows.TryGetValue(key, out pair) && IsValidCachedPair(pair))
                 {
                     DateTime stampDt = pair.Near.ParsedTime() <= pair.Far.ParsedTime() ? pair.Near.ParsedTime() : pair.Far.ParsedTime();
@@ -1687,19 +2171,19 @@ namespace BasisWidget
                     double basisPct = basis / pair.Near.Price * 100.0;
                     double? annual = days > 0 ? (double?)(basis / pair.Near.Price * 36500.0 / days) : null;
 
-                    item.PriceText = Formatting.FormatNumber(pair.Far.Price, 1, false, "");
+                    item.PriceText = Formatting.FormatNumber(pair.Far.Price, _spec.PriceDigits, false, "");
                     item.ChangePctText = Formatting.FormatNumber(pair.Far.ChangePct, 2, true, "%");
                     item.ChangePctValue = pair.Far.ChangePct;
-                    item.BasisText = Formatting.FormatNumber(basis, 1, true, "");
+                    item.BasisText = Formatting.FormatNumber(basis, _spec.PriceDigits, true, "");
                     item.AnnualText = Formatting.FormatNumber(annual, 2, true, "%");
                     item.ShowWarnDot = !fresh;
 
                     List<string> tips = new List<string>();
                     if (!fresh) tips.Add("上次有效");
-                    tips.Add("涨跌额 " + Formatting.FormatNumber(pair.Far.Change, 2, true, ""));
+                    tips.Add("涨跌额 " + Formatting.FormatNumber(pair.Far.Change, _spec.ChangeDigits, true, ""));
                     tips.Add(string.Format("交易日 {0} · 贴水率 {1}", pair.TradeDate, Formatting.FormatNumber(basisPct, 2, true, "%")));
                     tips.Add(holdingWin);
-                    tips.Add(string.Format("{0} · {1} · {2} · {3}", baseCode, Formatting.FormatNumber(pair.Near.Price, 1, false, ""), pair.Near.Source, pair.Near.TimeIso));
+                    tips.Add(string.Format("{0} · {1} · {2} · {3}", baseCode, Formatting.FormatNumber(pair.Near.Price, _spec.PriceDigits, false, ""), pair.Near.Source, pair.Near.TimeIso));
                     tips.Add(string.Format("{0} · {1} · {2}", code, pair.Far.Source, pair.Far.TimeIso));
                     item.ToolTipText = string.Join("\n", tips);
                 }
@@ -1719,7 +2203,7 @@ namespace BasisWidget
         }
 
         private static bool IsSavedFresh(string tradeDate, string sessionIso, bool dayClose, DateTime stamp,
-            IronSession sess, string startIso, string dayStr, DateTime anchor, bool current)
+            DceSession sess, string startIso, string dayStr, DateTime anchor, bool current)
         {
             if ((sess.Mode == "日盘收盘" || sess.Mode == "收盘" || sess.Mode == "休市") && !dayClose)
                 return false;

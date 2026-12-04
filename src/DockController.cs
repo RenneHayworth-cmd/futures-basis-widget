@@ -133,7 +133,7 @@ namespace BasisWidget
             Rect screen = FindScreenForRect(baseRect, screens);
 
             double clampedW = Math.Min(Math.Max(newWidth, 380.0), Math.Max(380.0, screen.Width - 16.0));
-            double clampedH = Math.Min(Math.Max(newHeight, 220.0), Math.Max(220.0, screen.Height - 24.0));
+            double clampedH = Math.Min(Math.Max(newHeight, 150.0), Math.Max(150.0, screen.Height - 24.0));
             if (Math.Abs(clampedW - baseRect.Width) <= 1.5 && Math.Abs(clampedH - baseRect.Height) <= 1.5)
                 return;
 

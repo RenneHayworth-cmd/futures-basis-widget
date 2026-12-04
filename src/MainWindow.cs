@@ -7,7 +7,6 @@ using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Documents;
 using System.Windows.Forms;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -26,13 +25,83 @@ namespace BasisWidget
     public sealed class MainWindow : Window
     {
         private const int GWL_EXSTYLE = -20;
+        private const int GWLP_WNDPROC = -4;
         private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const int WS_EX_LAYERED = 0x00080000;
+        private const uint LWA_ALPHA = 0x00000002;
+        private const int WM_STYLECHANGING = 0x007C;
+        private const int WM_NCDESTROY = 0x0082;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct STYLESTRUCT
+        {
+            public int styleOld;
+            public int styleNew;
+        }
+
+        private delegate IntPtr WndProcDelegate(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        private sealed class LayeredSubclassState
+        {
+            public IntPtr PrevWndProc;
+            public WndProcDelegate Proc;
+            public bool WantLayered;
+        }
+
+        private static readonly Dictionary<IntPtr, LayeredSubclassState> LayeredSubclasses = new Dictionary<IntPtr, LayeredSubclassState>();
 
         [DllImport("user32.dll")]
         private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
 
         [DllImport("user32.dll")]
         private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongW", SetLastError = true)]
+        private static extern IntPtr SetWindowLong32(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+        private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+        [DllImport("user32.dll", EntryPoint = "CallWindowProcW")]
+        private static extern IntPtr CallWindowProc(IntPtr lpPrevWndFunc, IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+
+        private static IntPtr SetWindowLongPtrCompat(IntPtr hWnd, int nIndex, IntPtr dwNewLong)
+        {
+            return IntPtr.Size == 8 ? SetWindowLongPtr64(hWnd, nIndex, dwNewLong) : SetWindowLong32(hWnd, nIndex, dwNewLong);
+        }
+
+        private static LayeredSubclassState EnsureLayeredSubclass(IntPtr hwnd)
+        {
+            LayeredSubclassState st;
+            if (LayeredSubclasses.TryGetValue(hwnd, out st))
+                return st;
+            st = new LayeredSubclassState();
+            st.Proc = delegate(IntPtr h, int msg, IntPtr wParam, IntPtr lParam)
+            {
+                IntPtr prev = st.PrevWndProc;
+                IntPtr res = CallWindowProc(prev, h, msg, wParam, lParam);
+                if (msg == WM_STYLECHANGING && wParam.ToInt32() == GWL_EXSTYLE && st.WantLayered && lParam != IntPtr.Zero)
+                {
+                    STYLESTRUCT ss = (STYLESTRUCT)Marshal.PtrToStructure(lParam, typeof(STYLESTRUCT));
+                    ss.styleNew |= WS_EX_LAYERED;
+                    Marshal.StructureToPtr(ss, lParam, false);
+                }
+                else if (msg == WM_NCDESTROY)
+                {
+                    LayeredSubclasses.Remove(h);
+                }
+                return res;
+            };
+            IntPtr procPtr = Marshal.GetFunctionPointerForDelegate(st.Proc);
+            IntPtr prevProc = SetWindowLongPtrCompat(hwnd, GWLP_WNDPROC, procPtr);
+            if (prevProc == IntPtr.Zero) return null;
+            st.PrevWndProc = prevProc;
+            LayeredSubclasses[hwnd] = st;
+            return st;
+        }
 
         private static readonly WpfBrush BrushCanvas = FrozenBrush(0xF5, 0xF5, 0xF4);
         private static readonly WpfBrush BrushSurface = FrozenBrush(0xFA, 0xFA, 0xF9);
@@ -48,20 +117,21 @@ namespace BasisWidget
         private static readonly WpfBrush BrushInkSecondary = FrozenBrush(0x37, 0x41, 0x51);
         private static readonly WpfBrush BrushInkMuted = FrozenBrush(0x52, 0x58, 0x66);
         private static readonly WpfBrush BrushUp = FrozenBrush(0xBE, 0x12, 0x3C);
-        private static readonly WpfBrush BrushDown = FrozenBrush(0x16, 0x65, 0x34);
+        private static readonly WpfBrush BrushDown = FrozenBrush(0x12, 0x8A, 0x46);
         private static readonly WpfBrush BrushWarn = FrozenBrush(0xB4, 0x53, 0x09);
         private static readonly WpfBrush BrushWarnDot = FrozenBrush(0xD9, 0x77, 0x06);
         private static readonly WpfBrush BrushCloseHoverBg = FrozenBrush(0xFE, 0xE2, 0xE2);
-        private static readonly WpfFontFamily FontMain = new WpfFontFamily("Segoe UI, Microsoft YaHei UI");
+        private static readonly WpfFontFamily FontMain = new WpfFontFamily("Microsoft YaHei UI, Segoe UI");
 
-        private const double WindowWidth = 442.0;
-        private const double TitleBarHeight = 33.0;
-        private static readonly double[] ColWidths = new double[] { 106, 70, 68, 48, 68, 80 };
+        private const double WindowWidth = 426.0;
+        private const double TitleBarHeight = 32.0;
+        private static readonly double[] ColWidths = new double[] { 102, 68, 66, 46, 66, 76 };
 
         private readonly WidgetSettings _settings;
         private readonly DockController _dock;
         private readonly IndexBasisEngine _indexEngine;
-        private readonly IronBasisEngine _ironEngine;
+        private readonly DceBasisEngine _ironEngine;
+        private readonly DceBasisEngine _mealEngine;
 
         private TextBlock _statusDot;
         private TextBlock _metaLabel;
@@ -77,10 +147,15 @@ namespace BasisWidget
         private ToolStripMenuItem _miPin;
         private ToolStripMenuItem _miTop;
         private readonly List<Tuple<double, ToolStripMenuItem>> _opacityItems = new List<Tuple<double, ToolStripMenuItem>>();
+        private readonly Dictionary<string, ToolStripMenuItem> _symbolMenuItems = new Dictionary<string, ToolStripMenuItem>(StringComparer.OrdinalIgnoreCase);
+        private const string KeepSymbolsMenuOpenTag = "KeepSymbolsMenuOpen";
+        private bool _keepSymbolsMenuOpen = false;
+        private int _keepSymbolsMenuOpenToken = 0;
 
         private DispatcherTimer _hoverTimer;
         private DispatcherTimer _indexTimer;
         private DispatcherTimer _ironTimer;
+        private DispatcherTimer _mealTimer;
 
         private bool _dragging = false;
         private System.Windows.Point _dragStartMouse;
@@ -89,33 +164,42 @@ namespace BasisWidget
         private bool _exiting = false;
         private bool _fetchingIndex = false;
         private bool _fetchingIron = false;
+        private bool _fetchingMeal = false;
+        private bool _syncingHolidays = false;
+        private string _lastHolidayCheckDate = "";
+        private long _lastHolidayRolloverProbeTick = 0;
+        private bool _pendingCalendarRefreshIndex = false;
+        private bool _pendingCalendarRefreshIron = false;
+        private bool _pendingCalendarRefreshMeal = false;
+        private int _indexGeneration = 0;
+        private int _ironGeneration = 0;
+        private int _mealGeneration = 0;
         private long _lastRevealRefreshTick = -999999;
 
         private BasisSnapshotView _lastIndexView;
-        private TableGroup _lastIronGroup;
-        private bool _lastIronLive;
+        private DceSnapshotResult _lastIronResult;
+        private DceSnapshotResult _lastMealResult;
 
         public MainWindow()
         {
             _settings = SettingsStore.Load();
             _dock = new DockController(_settings.GetDockEdge(), _settings.Pinned);
             _indexEngine = new IndexBasisEngine(Path.Combine(AppPaths.CacheDir, "index_basis_native.json"));
-            _ironEngine = new IronBasisEngine(Path.Combine(AppPaths.CacheDir, "iron_basis_native.json"));
+            _ironEngine = new DceBasisEngine(DceCommoditySpec.Iron, Path.Combine(AppPaths.CacheDir, DceCommoditySpec.Iron.CacheFileName));
+            _mealEngine = new DceBasisEngine(DceCommoditySpec.Meal, Path.Combine(AppPaths.CacheDir, DceCommoditySpec.Meal.CacheFileName));
 
             Title = "贴水看板";
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.NoResize;
             ShowInTaskbar = false;
             Topmost = _settings.AlwaysOnTop;
-            Opacity = _settings.Opacity;
+            Opacity = 1.0;
             Background = BrushCanvas;
             Width = WindowWidth;
-            Height = 492;
+            Height = 472;
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
-            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
-            TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
-            RenderOptions.SetClearTypeHint(this, ClearTypeHint.Enabled);
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
 
             BuildUi();
             BuildTray();
@@ -134,6 +218,9 @@ namespace BasisWidget
 
             _ironTimer = new DispatcherTimer();
             _ironTimer.Tick += delegate { _ironTimer.Stop(); TriggerIronFetch(false); };
+
+            _mealTimer = new DispatcherTimer();
+            _mealTimer.Tick += delegate { _mealTimer.Stop(); TriggerMealFetch(false); };
         }
 
         private static WpfBrush FrozenBrush(byte r, byte g, byte b)
@@ -143,33 +230,49 @@ namespace BasisWidget
             return brush;
         }
 
+        internal static void ApplyWindowOpacity(IntPtr hwnd, double opacity)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            if (double.IsNaN(opacity) || double.IsInfinity(opacity) || opacity < 0.55) opacity = 0.55;
+            if (opacity > 1.0) opacity = 1.0;
+
+            int exStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
+            if (opacity >= 0.995)
+            {
+                LayeredSubclassState st;
+                if (LayeredSubclasses.TryGetValue(hwnd, out st))
+                    st.WantLayered = false;
+                if ((exStyle & WS_EX_LAYERED) != 0)
+                {
+                    SetWindowLong(hwnd, GWL_EXSTYLE, exStyle & ~WS_EX_LAYERED);
+                }
+            }
+            else
+            {
+                LayeredSubclassState st = EnsureLayeredSubclass(hwnd);
+                if (st != null) st.WantLayered = true;
+                if ((exStyle & WS_EX_LAYERED) == 0)
+                {
+                    SetWindowLong(hwnd, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
+                }
+                byte alpha = (byte)Math.Round(opacity * 255.0);
+                SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+            }
+        }
+
         private void OnSourceInitialized(object sender, EventArgs e)
         {
             IntPtr hwnd = new WindowInteropHelper(this).Handle;
             int exStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
             SetWindowLong(hwnd, GWL_EXSTYLE, exStyle | WS_EX_TOOLWINDOW);
+            ApplyWindowOpacity(hwnd, _settings.Opacity);
         }
 
         private void OnLoaded(object sender, RoutedEventArgs e)
         {
-            ApplyDpiTextOptions();
             InitGeometry();
-            TriggerIndexFetch(false);
-            TriggerIronFetch(false);
-        }
-
-        private void ApplyDpiTextOptions()
-        {
-            double scale = 1.0;
-            PresentationSource src = PresentationSource.FromVisual(this);
-            if (src != null && src.CompositionTarget != null)
-            {
-                scale = src.CompositionTarget.TransformToDevice.M11;
-            }
-            // 125% 以上高分屏用 Ideal 获得平滑锐利的 DirectWrite 字形；100% 标准屏用 Display 对齐像素网格
-            TextOptions.SetTextFormattingMode(this, scale >= 1.20 ? TextFormattingMode.Ideal : TextFormattingMode.Display);
-            TextOptions.SetTextRenderingMode(this, TextRenderingMode.ClearType);
-            RenderOptions.SetClearTypeHint(this, ClearTypeHint.Enabled);
+            TriggerEnabledFetches(false);
+            TriggerHolidaySync();
         }
 
         private void InitGeometry()
@@ -216,18 +319,15 @@ namespace BasisWidget
             DockPanel.SetDock(headerRow, Dock.Top);
             dock.Children.Add(headerRow);
 
-            // 行容器（显式开启 ClearTypeHint 并设不透明背景，避免 ScrollViewer 降级为灰度抗锯齿）
+            // 行容器
             ScrollViewer sv = new ScrollViewer();
             sv.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
             sv.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
             sv.Background = BrushSurface;
-            RenderOptions.SetClearTypeHint(sv, ClearTypeHint.Enabled);
-            TextOptions.SetTextRenderingMode(sv, TextRenderingMode.ClearType);
 
             _rowsPanel = new StackPanel();
             _rowsPanel.Orientation = WpfOrientation.Vertical;
             _rowsPanel.Background = BrushSurface;
-            RenderOptions.SetClearTypeHint(_rowsPanel, ClearTypeHint.Enabled);
             sv.Content = _rowsPanel;
             dock.Children.Add(sv);
 
@@ -260,6 +360,7 @@ namespace BasisWidget
             bar.Padding = new Thickness(10, 0, 6, 0);
 
             Grid g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             bar.Child = g;
@@ -282,23 +383,41 @@ namespace BasisWidget
                 Foreground = BrushInk,
                 VerticalAlignment = WpfVerticalAlignment.Center
             };
+            TextBlock author = new TextBlock
+            {
+                Text = "by 桃囍耶耶",
+                FontFamily = FontMain,
+                FontSize = 11,
+                Foreground = BrushInkMuted,
+                VerticalAlignment = WpfVerticalAlignment.Center,
+                Margin = new Thickness(5, 1, 0, 0)
+            };
+            left.Children.Add(_statusDot);
+            left.Children.Add(title);
+            left.Children.Add(author);
+            Grid.SetColumn(left, 0);
+            g.Children.Add(left);
+
             _metaLabel = new TextBlock
             {
                 Text = "连接中",
                 FontFamily = FontMain,
                 FontSize = 11,
                 Foreground = BrushInkMuted,
+                HorizontalAlignment = WpfHorizontalAlignment.Center,
                 VerticalAlignment = WpfVerticalAlignment.Center,
-                Margin = new Thickness(6, 0, 0, 0)
+                Margin = new Thickness(6, 1, 6, 0)
             };
-            left.Children.Add(_statusDot);
-            left.Children.Add(title);
-            left.Children.Add(_metaLabel);
-            Grid.SetColumn(left, 0);
-            g.Children.Add(left);
+            Grid.SetColumn(_metaLabel, 1);
+            g.Children.Add(_metaLabel);
 
-            StackPanel right = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = WpfVerticalAlignment.Center };
-            _refreshBtn = MakeBarButton("刷新", "立即刷新股指与铁矿石贴水", out _refreshBtnText, delegate { TriggerManualRefresh(); });
+            StackPanel right = new StackPanel
+            {
+                Orientation = WpfOrientation.Horizontal,
+                HorizontalAlignment = WpfHorizontalAlignment.Right,
+                VerticalAlignment = WpfVerticalAlignment.Center
+            };
+            _refreshBtn = MakeBarButton("刷新", "立即刷新当前已选标的贴水", out _refreshBtnText, delegate { TriggerManualRefresh(); });
             _pinBtn = MakeBarButton(_settings.Pinned ? "已钉" : "钉住", "钉住时贴边不自动隐藏", out _pinBtnText, delegate { TogglePinned(!_settings.Pinned); });
             UpdatePinButtonStyle();
 
@@ -311,7 +430,7 @@ namespace BasisWidget
             right.Children.Add(_refreshBtn);
             right.Children.Add(_pinBtn);
             right.Children.Add(closeBtn);
-            Grid.SetColumn(right, 1);
+            Grid.SetColumn(right, 2);
             g.Children.Add(right);
 
             bar.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs ev)
@@ -462,7 +581,7 @@ namespace BasisWidget
                 TextBlock tb = new TextBlock();
                 tb.Text = labels[i];
                 tb.FontFamily = FontMain;
-                tb.FontSize = 12.5;
+                tb.FontSize = 12;
                 tb.FontWeight = FontWeights.Medium;
                 tb.Foreground = BrushInkSecondary;
                 tb.HorizontalAlignment = i == 0 ? WpfHorizontalAlignment.Left : WpfHorizontalAlignment.Right;
@@ -477,9 +596,39 @@ namespace BasisWidget
         private void RenderTable()
         {
             _rowsPanel.Children.Clear();
+            List<string> enabledIndex = GetEnabledIndexSymbols();
+            bool hasIndexEnabled = enabledIndex.Count > 0;
+            bool ironEnabled = IsIronEnabled();
+            bool mealEnabled = IsMealEnabled();
+
             List<TableGroup> allGroups = new List<TableGroup>();
-            if (_lastIndexView != null) allGroups.AddRange(_lastIndexView.Groups);
-            if (_lastIronGroup != null) allGroups.Add(_lastIronGroup);
+            if (hasIndexEnabled && _lastIndexView != null && _lastIndexView.Groups != null)
+            {
+                Dictionary<string, TableGroup> indexByCode = new Dictionary<string, TableGroup>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < _lastIndexView.Groups.Count; i++)
+                {
+                    TableGroup g = _lastIndexView.Groups[i];
+                    if (g != null && !string.IsNullOrEmpty(g.Code))
+                        indexByCode[g.Code] = g;
+                }
+                for (int i = 0; i < BasisCatalog.IndexSymbols.Length; i++)
+                {
+                    string sym = BasisCatalog.IndexSymbols[i];
+                    TableGroup matched;
+                    if (_settings.IsSymbolEnabled(sym) && indexByCode.TryGetValue(sym, out matched))
+                    {
+                        allGroups.Add(matched);
+                    }
+                }
+            }
+            if (ironEnabled && _lastIronResult != null && _lastIronResult.Group != null)
+            {
+                allGroups.Add(_lastIronResult.Group);
+            }
+            if (mealEnabled && _lastMealResult != null && _lastMealResult.Group != null)
+            {
+                allGroups.Add(_lastMealResult.Group);
+            }
 
             if (allGroups.Count == 0)
             {
@@ -493,6 +642,8 @@ namespace BasisWidget
                     Margin = new Thickness(0, 32, 0, 32)
                 };
                 _rowsPanel.Children.Add(empty);
+                UpdateTitleBarStatus(hasIndexEnabled, ironEnabled, mealEnabled);
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(AdjustWindowHeight));
                 return;
             }
 
@@ -506,22 +657,66 @@ namespace BasisWidget
                 }
             }
 
-            // 更新标题栏状态
-            string datePart = "";
-            string modePart = "";
-            if (_lastIndexView != null)
-            {
-                datePart = _lastIndexView.TradeDate != null && _lastIndexView.TradeDate.Length >= 10
-                    ? _lastIndexView.TradeDate.Substring(5) : (_lastIndexView.TradeDate ?? "");
-                modePart = _lastIndexView.Mode ?? "";
-            }
-            _metaLabel.Text = string.IsNullOrEmpty(datePart) ? modePart : (datePart + " · " + modePart);
-            bool live = (_lastIndexView != null && _lastIndexView.IsLive) || _lastIronLive;
-            bool warn = (_lastIndexView != null && _lastIndexView.HasError);
-            _statusDot.Foreground = warn ? BrushWarn : (live ? BrushDown : BrushLineStrong);
+            UpdateTitleBarStatus(hasIndexEnabled, ironEnabled, mealEnabled);
 
             // 自适应窗口精确高度
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(AdjustWindowHeight));
+        }
+
+        private static string FormatMetaText(string tradeDate, string mode)
+        {
+            string datePart = "";
+            if (!string.IsNullOrEmpty(tradeDate))
+            {
+                datePart = tradeDate.Length >= 10 ? tradeDate.Substring(5) : tradeDate;
+            }
+            string modePart = mode ?? "";
+            if (string.IsNullOrEmpty(datePart)) return modePart;
+            if (string.IsNullOrEmpty(modePart)) return datePart;
+            return datePart + " · " + modePart;
+        }
+
+        private static bool HasMeta(string tradeDate, string mode)
+        {
+            return !string.IsNullOrEmpty(tradeDate) || !string.IsNullOrEmpty(mode);
+        }
+
+        public static string ResolveTitleBarMeta(BasisSnapshotView activeIndex, DceSnapshotResult activeIron, DceSnapshotResult activeMeal)
+        {
+            if (activeIndex != null && activeIndex.IsLive && HasMeta(activeIndex.TradeDate, activeIndex.Mode))
+                return FormatMetaText(activeIndex.TradeDate, activeIndex.Mode);
+            if (activeIron != null && activeIron.IsLive && HasMeta(activeIron.TradeDate, activeIron.Mode))
+                return FormatMetaText(activeIron.TradeDate, activeIron.Mode);
+            if (activeMeal != null && activeMeal.IsLive && HasMeta(activeMeal.TradeDate, activeMeal.Mode))
+                return FormatMetaText(activeMeal.TradeDate, activeMeal.Mode);
+
+            if (activeIndex != null && HasMeta(activeIndex.TradeDate, activeIndex.Mode))
+                return FormatMetaText(activeIndex.TradeDate, activeIndex.Mode);
+            if (activeIron != null && HasMeta(activeIron.TradeDate, activeIron.Mode))
+                return FormatMetaText(activeIron.TradeDate, activeIron.Mode);
+            if (activeMeal != null && HasMeta(activeMeal.TradeDate, activeMeal.Mode))
+                return FormatMetaText(activeMeal.TradeDate, activeMeal.Mode);
+
+            return "连接中";
+        }
+
+        private void UpdateTitleBarStatus(bool hasIndexEnabled, bool ironEnabled, bool mealEnabled)
+        {
+            BasisSnapshotView activeIndex = (hasIndexEnabled && _lastIndexView != null
+                && _lastIndexView.Groups != null && _lastIndexView.Groups.Count > 0)
+                ? _lastIndexView : null;
+            DceSnapshotResult activeIron = (ironEnabled && _lastIronResult != null) ? _lastIronResult : null;
+            DceSnapshotResult activeMeal = (mealEnabled && _lastMealResult != null) ? _lastMealResult : null;
+
+            _metaLabel.Text = ResolveTitleBarMeta(activeIndex, activeIron, activeMeal);
+
+            bool live = (activeIndex != null && activeIndex.IsLive)
+                || (activeIron != null && activeIron.IsLive)
+                || (activeMeal != null && activeMeal.IsLive);
+            bool warn = (activeIndex != null && activeIndex.HasError)
+                || (activeIron != null && activeIron.HasError)
+                || (activeMeal != null && activeMeal.HasError);
+            _statusDot.Foreground = warn ? BrushWarn : (live ? BrushDown : BrushLineStrong);
         }
 
         private void AdjustWindowHeight()
@@ -553,7 +748,7 @@ namespace BasisWidget
             {
                 Text = grp.Name,
                 FontFamily = FontMain,
-                FontSize = 13.5,
+                FontSize = 13,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = BrushInk,
                 VerticalAlignment = WpfVerticalAlignment.Center
@@ -562,7 +757,7 @@ namespace BasisWidget
             {
                 Text = " " + grp.Code,
                 FontFamily = FontMain,
-                FontSize = 11.5,
+                FontSize = 11,
                 FontWeight = FontWeights.Medium,
                 Foreground = BrushInkSecondary,
                 VerticalAlignment = WpfVerticalAlignment.Center,
@@ -603,7 +798,7 @@ namespace BasisWidget
             b.Background = BrushSurface;
             b.BorderBrush = BrushLine;
             b.BorderThickness = isLast ? new Thickness(0) : new Thickness(0, 0, 0, 1);
-            b.Padding = new Thickness(0, 6, 0, 6);
+            b.Padding = new Thickness(0, 5.5, 0, 5.5);
             if (!string.IsNullOrEmpty(row.ToolTipText)) b.ToolTip = row.ToolTipText;
 
             b.MouseEnter += delegate { b.Background = BrushSubtle; };
@@ -621,31 +816,27 @@ namespace BasisWidget
                     CornerRadius = new CornerRadius(4),
                     Padding = new Thickness(5, 1, 5, 1)
                 };
-                TextBlock badgeTb = new TextBlock
+                badge.Child = new TextBlock
                 {
                     Text = row.Code,
                     FontFamily = FontMain,
-                    FontSize = 13,
-                    FontWeight = FontWeights.SemiBold,
+                    FontSize = 12.5,
+                    FontWeight = FontWeights.Medium,
                     Foreground = WpfBrushes.White
                 };
-                Typography.SetNumeralAlignment(badgeTb, FontNumeralAlignment.Tabular);
-                badge.Child = badgeTb;
                 codePanel.Children.Add(badge);
             }
             else
             {
-                TextBlock codeTb = new TextBlock
+                codePanel.Children.Add(new TextBlock
                 {
                     Text = row.Code,
                     FontFamily = FontMain,
-                    FontSize = 13,
+                    FontSize = 12.5,
                     FontWeight = FontWeights.Medium,
                     Foreground = BrushInk,
                     VerticalAlignment = WpfVerticalAlignment.Center
-                };
-                Typography.SetNumeralAlignment(codeTb, FontNumeralAlignment.Tabular);
-                codePanel.Children.Add(codeTb);
+                });
             }
             if (row.ShowWarnDot)
             {
@@ -686,24 +877,22 @@ namespace BasisWidget
 
             // 列 5: 年化（临近交割标注）
             StackPanel annPanel = new StackPanel { Orientation = WpfOrientation.Vertical, HorizontalAlignment = WpfHorizontalAlignment.Right, VerticalAlignment = WpfVerticalAlignment.Center, Margin = new Thickness(4, 0, 10, 0) };
-            TextBlock annTb = new TextBlock
+            annPanel.Children.Add(new TextBlock
             {
                 Text = row.AnnualText,
                 FontFamily = FontMain,
-                FontSize = 13,
+                FontSize = 12.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = BrushInk,
                 HorizontalAlignment = WpfHorizontalAlignment.Right
-            };
-            Typography.SetNumeralAlignment(annTb, FontNumeralAlignment.Tabular);
-            annPanel.Children.Add(annTb);
+            });
             if (row.NearDelivery)
             {
                 annPanel.Children.Add(new TextBlock
                 {
                     Text = "临近交割",
                     FontFamily = FontMain,
-                    FontSize = 10.5,
+                    FontSize = 10,
                     Foreground = BrushWarn,
                     HorizontalAlignment = WpfHorizontalAlignment.Right
                 });
@@ -718,19 +907,17 @@ namespace BasisWidget
 
         private static TextBlock MakeNumCell(string text, WpfBrush fg, bool bold, double rightPad)
         {
-            TextBlock tb = new TextBlock
+            return new TextBlock
             {
                 Text = text ?? "—",
                 FontFamily = FontMain,
-                FontSize = 13,
+                FontSize = 12.5,
                 FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal,
                 Foreground = fg,
                 HorizontalAlignment = WpfHorizontalAlignment.Right,
                 VerticalAlignment = WpfVerticalAlignment.Center,
                 Padding = new Thickness(4, 0, rightPad, 0)
             };
-            Typography.SetNumeralAlignment(tb, FontNumeralAlignment.Tabular);
-            return tb;
         }
 
         private void SetPeekVisual(DockEdge edge, bool active)
@@ -781,72 +968,301 @@ namespace BasisWidget
         }
 
         // ------------------------------------------------------------ Data Fetching
+        private List<string> GetEnabledIndexSymbols()
+        {
+            List<string> enabled = _settings.GetEnabledSymbols();
+            List<string> indexSyms = new List<string>();
+            for (int i = 0; i < enabled.Count; i++)
+            {
+                if (BasisCatalog.IsIndexSymbol(enabled[i]))
+                    indexSyms.Add(enabled[i]);
+            }
+            return indexSyms;
+        }
+
+        private bool IsIronEnabled()
+        {
+            return _settings.IsSymbolEnabled(DceCommoditySpec.Iron.Symbol);
+        }
+
+        private bool IsMealEnabled()
+        {
+            return _settings.IsSymbolEnabled(DceCommoditySpec.Meal.Symbol);
+        }
+
+        private void UpdateRefreshButtonLabel()
+        {
+            if (!_fetchingIndex && !_fetchingIron && !_fetchingMeal)
+            {
+                _refreshBtnText.Text = "刷新";
+            }
+        }
+
+        private void TriggerEnabledFetches(bool manual)
+        {
+            if (GetEnabledIndexSymbols().Count > 0)
+                TriggerIndexFetch(manual);
+            if (IsIronEnabled())
+                TriggerIronFetch(manual);
+            if (IsMealEnabled())
+                TriggerMealFetch(manual);
+        }
+
         private void TriggerManualRefresh()
         {
             _refreshBtnText.Text = "刷新中";
-            TriggerIndexFetch(true);
-            TriggerIronFetch(true);
+            TriggerEnabledFetches(true);
+            UpdateRefreshButtonLabel();
+        }
+
+        private void CheckHolidaySyncOnDateRollover()
+        {
+            if (_exiting || _syncingHolidays) return;
+            string today = MarketCalendar.NowShanghai().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            if (today != _lastHolidayCheckDate)
+            {
+                TriggerHolidaySync();
+            }
+        }
+
+        private void MaybeCheckHolidayDateRollover()
+        {
+            if (_exiting || _syncingHolidays) return;
+            long nowTick = MonotonicClock.ElapsedMs;
+            if (nowTick - _lastHolidayRolloverProbeTick < 600000) return;
+            _lastHolidayRolloverProbeTick = nowTick;
+            DateTime now = MarketCalendar.NowShanghai();
+            string today = now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            if (today != _lastHolidayCheckDate || MarketCalendar.GetYearsNeedingFetch(now, false).Count > 0)
+            {
+                TriggerHolidaySync();
+            }
+        }
+
+        private void TriggerHolidaySync()
+        {
+            if (_syncingHolidays || _exiting) return;
+            DateTime now = MarketCalendar.NowShanghai();
+            _lastHolidayCheckDate = now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            _lastHolidayRolloverProbeTick = MonotonicClock.ElapsedMs;
+            if (MarketCalendar.GetYearsNeedingFetch(now, false).Count == 0) return;
+
+            _syncingHolidays = true;
+            Task.Run(delegate
+            {
+                bool updated = false;
+                try { updated = HolidaySyncService.SyncMissingYears(now, false); }
+                catch { }
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _syncingHolidays = false;
+                    if (updated && !_exiting)
+                    {
+                        _indexEngine.InvalidateView();
+                        _ironEngine.InvalidateView();
+                        _mealEngine.InvalidateView();
+
+                        if (GetEnabledIndexSymbols().Count > 0)
+                        {
+                            if (_fetchingIndex) _pendingCalendarRefreshIndex = true;
+                            else TriggerIndexFetch(false);
+                        }
+                        if (IsIronEnabled())
+                        {
+                            if (_fetchingIron) _pendingCalendarRefreshIron = true;
+                            else TriggerIronFetch(false);
+                        }
+                        if (IsMealEnabled())
+                        {
+                            if (_fetchingMeal) _pendingCalendarRefreshMeal = true;
+                            else TriggerMealFetch(false);
+                        }
+                    }
+                }));
+            });
         }
 
         private void TriggerIndexFetch(bool manual)
         {
+            if (_exiting) return;
+            CheckHolidaySyncOnDateRollover();
+            List<string> activeProducts = GetEnabledIndexSymbols();
+            if (activeProducts.Count == 0)
+            {
+                _indexTimer.Stop();
+                _lastIndexView = null;
+                _pendingCalendarRefreshIndex = false;
+                UpdateRefreshButtonLabel();
+                return;
+            }
             if (_fetchingIndex) return;
             _fetchingIndex = true;
+            int requestGen = _indexGeneration;
             Task.Run(delegate
             {
                 BasisSnapshotView view = null;
-                try { view = _indexEngine.Snapshot(manual); }
+                try { view = _indexEngine.Snapshot(manual, activeProducts); }
                 catch { }
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     _fetchingIndex = false;
-                    if (!_fetchingIron) _refreshBtnText.Text = "刷新";
-                    if (view != null)
+                    UpdateRefreshButtonLabel();
+                    if (_exiting) return;
+
+                    if (GetEnabledIndexSymbols().Count == 0)
+                    {
+                        _indexTimer.Stop();
+                        _lastIndexView = null;
+                        _pendingCalendarRefreshIndex = false;
+                        return;
+                    }
+
+                    bool selectionChanged = (requestGen != _indexGeneration);
+                    if (view != null && !selectionChanged)
                     {
                         _lastIndexView = view;
                         RenderTable();
                         _indexTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(500, view.NextRefreshMs));
                     }
-                    else
+                    else if (!selectionChanged)
                     {
                         _indexTimer.Interval = TimeSpan.FromMilliseconds(15000);
                     }
-                    if (!_exiting) _indexTimer.Start();
+
+                    if (selectionChanged || _pendingCalendarRefreshIndex)
+                    {
+                        _pendingCalendarRefreshIndex = false;
+                        TriggerIndexFetch(false);
+                    }
+                    else
+                    {
+                        _indexTimer.Start();
+                    }
                 }));
             });
         }
 
         private void TriggerIronFetch(bool manual)
         {
+            if (_exiting) return;
+            CheckHolidaySyncOnDateRollover();
+            if (!IsIronEnabled())
+            {
+                _ironTimer.Stop();
+                _lastIronResult = null;
+                _pendingCalendarRefreshIron = false;
+                UpdateRefreshButtonLabel();
+                return;
+            }
             if (_fetchingIron) return;
             _fetchingIron = true;
+            int requestGen = _ironGeneration;
             Task.Run(delegate
             {
-                Tuple<TableGroup, int, bool> res = null;
+                DceSnapshotResult res = null;
                 try { res = _ironEngine.Snapshot(manual); }
                 catch { }
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     _fetchingIron = false;
-                    if (!_fetchingIndex) _refreshBtnText.Text = "刷新";
-                    if (res != null)
+                    UpdateRefreshButtonLabel();
+                    if (_exiting) return;
+
+                    if (!IsIronEnabled())
                     {
-                        _lastIronGroup = res.Item1;
-                        _lastIronLive = res.Item3;
-                        RenderTable();
-                        _ironTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(500, res.Item2));
+                        _ironTimer.Stop();
+                        _lastIronResult = null;
+                        _pendingCalendarRefreshIron = false;
+                        return;
                     }
-                    else
+
+                    bool selectionChanged = (requestGen != _ironGeneration);
+                    if (res != null && !selectionChanged)
+                    {
+                        _lastIronResult = res;
+                        RenderTable();
+                        _ironTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(500, res.NextRefreshMs));
+                    }
+                    else if (!selectionChanged)
                     {
                         _ironTimer.Interval = TimeSpan.FromMilliseconds(15000);
                     }
-                    if (!_exiting) _ironTimer.Start();
+
+                    if (selectionChanged || _pendingCalendarRefreshIron)
+                    {
+                        _pendingCalendarRefreshIron = false;
+                        TriggerIronFetch(false);
+                    }
+                    else
+                    {
+                        _ironTimer.Start();
+                    }
+                }));
+            });
+        }
+
+        private void TriggerMealFetch(bool manual)
+        {
+            if (_exiting) return;
+            CheckHolidaySyncOnDateRollover();
+            if (!IsMealEnabled())
+            {
+                _mealTimer.Stop();
+                _lastMealResult = null;
+                _pendingCalendarRefreshMeal = false;
+                UpdateRefreshButtonLabel();
+                return;
+            }
+            if (_fetchingMeal) return;
+            _fetchingMeal = true;
+            int requestGen = _mealGeneration;
+            Task.Run(delegate
+            {
+                DceSnapshotResult res = null;
+                try { res = _mealEngine.Snapshot(manual); }
+                catch { }
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _fetchingMeal = false;
+                    UpdateRefreshButtonLabel();
+                    if (_exiting) return;
+
+                    if (!IsMealEnabled())
+                    {
+                        _mealTimer.Stop();
+                        _lastMealResult = null;
+                        _pendingCalendarRefreshMeal = false;
+                        return;
+                    }
+
+                    bool selectionChanged = (requestGen != _mealGeneration);
+                    if (res != null && !selectionChanged)
+                    {
+                        _lastMealResult = res;
+                        RenderTable();
+                        _mealTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(500, res.NextRefreshMs));
+                    }
+                    else if (!selectionChanged)
+                    {
+                        _mealTimer.Interval = TimeSpan.FromMilliseconds(15000);
+                    }
+
+                    if (selectionChanged || _pendingCalendarRefreshMeal)
+                    {
+                        _pendingCalendarRefreshMeal = false;
+                        TriggerMealFetch(false);
+                    }
+                    else
+                    {
+                        _mealTimer.Start();
+                    }
                 }));
             });
         }
 
         private void OnHoverTick(object sender, EventArgs e)
         {
+            MaybeCheckHolidayDateRollover();
             string action = _dock.OnTick(this, SetPeekVisual);
             if (action == "reveal")
             {
@@ -854,8 +1270,7 @@ namespace BasisWidget
                 if (now - _lastRevealRefreshTick >= 15000)
                 {
                     _lastRevealRefreshTick = now;
-                    TriggerIndexFetch(false);
-                    TriggerIronFetch(false);
+                    TriggerEnabledFetches(false);
                 }
             }
         }
@@ -864,8 +1279,28 @@ namespace BasisWidget
         private void BuildTray()
         {
             _trayMenu = new ContextMenuStrip();
-            _trayMenu.Opening += delegate { _dock.MenuOpen = true; };
-            _trayMenu.Closed += delegate { _dock.MenuOpen = false; };
+            _trayMenu.Opening += delegate
+            {
+                _keepSymbolsMenuOpen = false;
+                _keepSymbolsMenuOpenToken++;
+                _dock.MenuOpen = true;
+                SyncSymbolMenuChecks();
+            };
+            _trayMenu.ItemClicked += delegate(object s, ToolStripItemClickedEventArgs ev)
+            {
+                if (!IsKeepSymbolsMenuOpenItem(ev.ClickedItem))
+                {
+                    _keepSymbolsMenuOpen = false;
+                    _keepSymbolsMenuOpenToken++;
+                }
+            };
+            _trayMenu.Closing += OnSymbolsAwareMenuClosing;
+            _trayMenu.Closed += delegate
+            {
+                _keepSymbolsMenuOpen = false;
+                _keepSymbolsMenuOpenToken++;
+                _dock.MenuOpen = false;
+            };
 
             ToolStripMenuItem miShow = new ToolStripMenuItem("显示 / 展开看板");
             miShow.Click += delegate { ActivateFromExternal(); };
@@ -878,6 +1313,37 @@ namespace BasisWidget
             ToolStripMenuItem miRef = new ToolStripMenuItem("立即刷新");
             miRef.Click += delegate { TriggerManualRefresh(); };
             _trayMenu.Items.Add(miRef);
+
+            _trayMenu.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem miSymbols = new ToolStripMenuItem("显示标的");
+            miSymbols.DropDown.AutoClose = true;
+            miSymbols.DropDown.ItemClicked += delegate(object s, ToolStripItemClickedEventArgs ev)
+            {
+                _keepSymbolsMenuOpen = IsKeepSymbolsMenuOpenItem(ev.ClickedItem);
+                _keepSymbolsMenuOpenToken++;
+            };
+            miSymbols.DropDown.Closing += OnSymbolsAwareMenuClosing;
+            miSymbols.DropDown.Closed += delegate
+            {
+                _keepSymbolsMenuOpen = false;
+                _keepSymbolsMenuOpenToken++;
+            };
+            AddSymbolMenuItem(miSymbols, "IH", "上证50 (IH)");
+            AddSymbolMenuItem(miSymbols, "IF", "沪深300 (IF)");
+            AddSymbolMenuItem(miSymbols, "IC", "中证500 (IC)");
+            AddSymbolMenuItem(miSymbols, "IM", "中证1000 (IM)");
+            miSymbols.DropDownItems.Add(new ToolStripSeparator());
+            AddSymbolMenuItem(miSymbols, "I", "铁矿石 (I)");
+            AddSymbolMenuItem(miSymbols, "M", "豆粕 (M)");
+            miSymbols.DropDownItems.Add(new ToolStripSeparator());
+            ToolStripMenuItem miResetSymbols = new ToolStripMenuItem("恢复默认（IC / IM / 铁矿石）");
+            miResetSymbols.Tag = KeepSymbolsMenuOpenTag;
+            miResetSymbols.MouseDown += OnKeepSymbolsMenuItemMouseDown;
+            miResetSymbols.Click += delegate { ResetDefaultSymbols(); };
+            miSymbols.DropDownItems.Add(miResetSymbols);
+            SyncSymbolMenuChecks();
+            _trayMenu.Items.Add(miSymbols);
 
             _trayMenu.Items.Add(new ToolStripSeparator());
 
@@ -927,6 +1393,183 @@ namespace BasisWidget
             };
         }
 
+        private static bool IsKeepSymbolsMenuOpenItem(ToolStripItem item)
+        {
+            return item != null && string.Equals(item.Tag as string, KeepSymbolsMenuOpenTag, StringComparison.Ordinal);
+        }
+
+        private void OnKeepSymbolsMenuItemMouseDown(object sender, System.Windows.Forms.MouseEventArgs e)
+        {
+            if (e != null && e.Button == MouseButtons.Left)
+            {
+                _keepSymbolsMenuOpen = true;
+                _keepSymbolsMenuOpenToken++;
+            }
+        }
+
+        private void OnSymbolsAwareMenuClosing(object sender, ToolStripDropDownClosingEventArgs e)
+        {
+            if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked && _keepSymbolsMenuOpen)
+            {
+                e.Cancel = true;
+                int token = _keepSymbolsMenuOpenToken;
+                Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
+                {
+                    if (_keepSymbolsMenuOpenToken == token)
+                    {
+                        _keepSymbolsMenuOpen = false;
+                    }
+                }));
+                return;
+            }
+            _keepSymbolsMenuOpen = false;
+            _keepSymbolsMenuOpenToken++;
+        }
+
+        private void AddSymbolMenuItem(ToolStripMenuItem parent, string symbol, string label)
+        {
+            ToolStripMenuItem item = new ToolStripMenuItem(label);
+            item.Tag = KeepSymbolsMenuOpenTag;
+            item.CheckOnClick = false;
+            item.MouseDown += OnKeepSymbolsMenuItemMouseDown;
+            item.Click += delegate { ToggleSymbol(symbol); };
+            parent.DropDownItems.Add(item);
+            _symbolMenuItems[symbol] = item;
+        }
+
+        private void SyncSymbolMenuChecks()
+        {
+            foreach (KeyValuePair<string, ToolStripMenuItem> kv in _symbolMenuItems)
+            {
+                kv.Value.Checked = _settings.IsSymbolEnabled(kv.Key);
+            }
+        }
+
+        private void ToggleSymbol(string symbol)
+        {
+            List<string> current = _settings.GetEnabledSymbols();
+            bool currentlyEnabled = _settings.IsSymbolEnabled(symbol);
+            if (currentlyEnabled)
+            {
+                if (current.Count <= 1)
+                {
+                    SyncSymbolMenuChecks();
+                    return;
+                }
+                List<string> next = new List<string>();
+                for (int i = 0; i < current.Count; i++)
+                {
+                    if (!string.Equals(current[i], symbol, StringComparison.OrdinalIgnoreCase))
+                        next.Add(current[i]);
+                }
+                ApplyEnabledSymbols(next);
+            }
+            else
+            {
+                List<string> next = new List<string>(current);
+                next.Add(symbol);
+                ApplyEnabledSymbols(next);
+            }
+        }
+
+        private void ResetDefaultSymbols()
+        {
+            ApplyEnabledSymbols(BasisCatalog.DefaultSymbols);
+        }
+
+        private static bool StringListsEqual(List<string> a, List<string> b)
+        {
+            if (a == null && b == null) return true;
+            if (a == null || b == null || a.Count != b.Count) return false;
+            for (int i = 0; i < a.Count; i++)
+            {
+                if (!string.Equals(a[i], b[i], StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            return true;
+        }
+
+        private void ApplyEnabledSymbols(IEnumerable<string> nextRaw)
+        {
+            List<string> prevAll = _settings.GetEnabledSymbols();
+            List<string> nextAll = BasisCatalog.NormalizeEnabled(nextRaw);
+            if (StringListsEqual(prevAll, nextAll))
+            {
+                SyncSymbolMenuChecks();
+                return;
+            }
+
+            List<string> prevIndex = GetEnabledIndexSymbols();
+            bool prevIron = IsIronEnabled();
+            bool prevMeal = IsMealEnabled();
+
+            _settings.SetEnabledSymbols(nextAll);
+            SettingsStore.Save(_settings);
+            SyncSymbolMenuChecks();
+
+            List<string> nextIndex = GetEnabledIndexSymbols();
+            bool nextIron = IsIronEnabled();
+            bool nextMeal = IsMealEnabled();
+            bool indexChanged = !StringListsEqual(prevIndex, nextIndex);
+
+            if (nextIndex.Count == 0)
+            {
+                if (prevIndex.Count > 0)
+                {
+                    _indexGeneration++;
+                    _indexTimer.Stop();
+                    _lastIndexView = null;
+                    _pendingCalendarRefreshIndex = false;
+                    _indexEngine.InvalidateView();
+                }
+            }
+            else if (indexChanged)
+            {
+                _indexGeneration++;
+                _indexTimer.Stop();
+                _indexEngine.InvalidateView();
+            }
+
+            if (prevIron && !nextIron)
+            {
+                _ironGeneration++;
+                _ironTimer.Stop();
+                _lastIronResult = null;
+                _pendingCalendarRefreshIron = false;
+                _ironEngine.InvalidateView();
+            }
+            else if (!prevIron && nextIron)
+            {
+                _ironGeneration++;
+                _ironTimer.Stop();
+                _ironEngine.InvalidateView();
+            }
+
+            if (prevMeal && !nextMeal)
+            {
+                _mealGeneration++;
+                _mealTimer.Stop();
+                _lastMealResult = null;
+                _pendingCalendarRefreshMeal = false;
+                _mealEngine.InvalidateView();
+            }
+            else if (!prevMeal && nextMeal)
+            {
+                _mealGeneration++;
+                _mealTimer.Stop();
+                _mealEngine.InvalidateView();
+            }
+
+            RenderTable();
+
+            if (indexChanged && nextIndex.Count > 0)
+                TriggerIndexFetch(false);
+            if (!prevIron && nextIron)
+                TriggerIronFetch(false);
+            if (!prevMeal && nextMeal)
+                TriggerMealFetch(false);
+        }
+
         private static Icon CreateTrayIcon()
         {
             try
@@ -963,8 +1606,10 @@ namespace BasisWidget
 
         private void SetOpacityPreset(double value)
         {
+            if (double.IsNaN(value) || double.IsInfinity(value) || value < 0.55) value = 0.55;
+            if (value > 1.0) value = 1.0;
             _settings.Opacity = value;
-            Opacity = value;
+            ApplyWindowOpacity(new WindowInteropHelper(this).Handle, value);
             for (int i = 0; i < _opacityItems.Count; i++)
                 _opacityItems[i].Item2.Checked = Math.Abs(_opacityItems[i].Item1 - value) < 0.03;
             SettingsStore.Save(_settings);
@@ -1014,6 +1659,7 @@ namespace BasisWidget
             _hoverTimer.Stop();
             _indexTimer.Stop();
             _ironTimer.Stop();
+            _mealTimer.Stop();
             if (_trayIcon != null)
             {
                 _trayIcon.Visible = false;
