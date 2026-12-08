@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_desc">实时展示股指（IH/IF/IC/IM）与商品（铁矿石/豆粕）贴水</string>
+</resources>

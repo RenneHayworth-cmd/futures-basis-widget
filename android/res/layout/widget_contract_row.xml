@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_contract_row_root"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="#FAFAF9"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingLeft="6dp"
+    android:paddingTop="7dp"
+    android:paddingRight="6dp"
+    android:paddingBottom="7dp">
+
+    <LinearLayout
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1.04"
+        android:gravity="start|center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/wc_code_badge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/widget_badge_bg"
+            android:paddingLeft="5dp"
+            android:paddingTop="1dp"
+            android:paddingRight="5dp"
+            android:paddingBottom="1dp"
+            android:singleLine="true"
+            android:textColor="#FFFFFF"
+            android:textSize="13sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/wc_code_plain"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:singleLine="true"
+            android:textColor="#1F2937"
+            android:textSize="13sp" />
+
+        <ImageView
+            android:id="@+id/wc_warn_dot"
+            android:layout_width="6dp"
+            android:layout_height="6dp"
+            android:layout_marginLeft="3dp"
+            android:contentDescription=""
+            android:src="@drawable/widget_warn_dot"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/wc_price"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="0.66"
+        android:gravity="end|center_vertical"
+        android:singleLine="true"
+        android:textColor="#1F2937"
+        android:textSize="13.5sp" />
+
+    <TextView
+        android:id="@+id/wc_pct"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="0.62"
+        android:gravity="end|center_vertical"
+        android:singleLine="true"
+        android:textColor="#1F2937"
+        android:textSize="13.5sp" />
+
+    <TextView
+        android:id="@+id/wc_days"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="0.36"
+        android:gravity="end|center_vertical"
+        android:singleLine="true"
+        android:textColor="#1F2937"
+        android:textSize="13.5sp" />
+
+    <TextView
+        android:id="@+id/wc_basis"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="0.74"
+        android:gravity="end|center_vertical"
+        android:singleLine="true"
+        android:textColor="#1F2937"
+        android:textSize="13.5sp"
+        android:textStyle="bold" />
+
+    <LinearLayout
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="0.80"
+        android:gravity="end|center_vertical"
+        android:orientation="vertical">
+
+        <TextView
+            android:id="@+id/wc_annual"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:singleLine="true"
+            android:textColor="#1F2937"
+            android:textSize="13.5sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/wc_near"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:singleLine="true"
+            android:text="临近交割"
+            android:textColor="#B45309"
+            android:textSize="10sp"
+            android:visibility="gone" />
+    </LinearLayout>
+</LinearLayout>

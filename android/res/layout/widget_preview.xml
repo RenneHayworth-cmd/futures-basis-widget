@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_bg"
+    android:orientation="vertical"
+    android:padding="1dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="34dp"
+        android:background="@drawable/widget_header_bg"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingLeft="10dp"
+        android:paddingRight="8dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginRight="4dp"
+            android:text="●"
+            android:textColor="#128A46"
+            android:textSize="9sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="贴水看板"
+            android:textColor="#1F2937"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:text="盘中实时"
+            android:textColor="#525866"
+            android:textSize="11sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/widget_btn_bg"
+            android:paddingLeft="8dp"
+            android:paddingTop="3dp"
+            android:paddingRight="8dp"
+            android:paddingBottom="3dp"
+            android:text="刷新"
+            android:textColor="#374151"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <ImageView
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="#DCD9D4"
+        android:contentDescription="" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#EAE8E4"
+        android:orientation="horizontal"
+        android:paddingLeft="8dp"
+        android:paddingTop="5dp"
+        android:paddingRight="8dp"
+        android:paddingBottom="5dp">
+
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1.04" android:text="合约" android:textColor="#374151" android:textSize="11sp" android:textStyle="bold" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="0.68" android:gravity="end" android:text="价格" android:textColor="#374151" android:textSize="11sp" android:textStyle="bold" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="0.66" android:gravity="end" android:text="涨跌幅" android:textColor="#374151" android:textSize="11sp" android:textStyle="bold" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="0.44" android:gravity="end" android:text="天数" android:textColor="#374151" android:textSize="11sp" android:textStyle="bold" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="0.66" android:gravity="end" android:text="基差" android:textColor="#374151" android:textSize="11sp" android:textStyle="bold" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="0.78" android:gravity="end" android:text="年化" android:textColor="#374151" android:textSize="11sp" android:textStyle="bold" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#E2ECFD"
+        android:orientation="horizontal"
+        android:paddingLeft="8dp"
+        android:paddingTop="6dp"
+        android:paddingRight="8dp"
+        android:paddingBottom="6dp">
+
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1.04" android:text="中证500 IC" android:textColor="#1F2937" android:textSize="11.5sp" android:textStyle="bold" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="0.68" android:gravity="end" android:text="6350.56" android:textColor="#1F2937" android:textSize="11.5sp" android:textStyle="bold" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="0.66" android:gravity="end" android:text="-1.01%" android:textColor="#128A46" android:textSize="11.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1.88" android:gravity="end" android:text="15:00:00" android:textColor="#525866" android:textSize="10.5sp" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#FAFAF9"
+        android:orientation="horizontal"
+        android:paddingLeft="8dp"
+        android:paddingTop="6dp"
+        android:paddingRight="8dp"
+        android:paddingBottom="6dp">
+
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1.04" android:text="IC2612" android:textColor="#2563EB" android:textSize="11.5sp" android:textStyle="bold" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="0.68" android:gravity="end" android:text="6312.40" android:textColor="#1F2937" android:textSize="11.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="0.66" android:gravity="end" android:text="-1.21%" android:textColor="#128A46" android:textSize="11.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="0.44" android:gravity="end" android:text="11" android:textColor="#1F2937" android:textSize="11.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="0.66" android:gravity="end" android:text="+38.16" android:textColor="#1F2937" android:textSize="11.5sp" android:textStyle="bold" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="0.78" android:gravity="end" android:text="+19.94%" android:textColor="#1F2937" android:textSize="11.5sp" android:textStyle="bold" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#E2ECFD"
+        android:orientation="horizontal"
+        android:paddingLeft="8dp"
+        android:paddingTop="6dp"
+        android:paddingRight="8dp"
+        android:paddingBottom="6dp">
+
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1.04" android:text="中证1000 IM" android:textColor="#1F2937" android:textSize="11.5sp" android:textStyle="bold" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="0.68" android:gravity="end" android:text="5973.52" android:textColor="#1F2937" android:textSize="11.5sp" android:textStyle="bold" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="0.66" android:gravity="end" android:text="-1.59%" android:textColor="#128A46" android:textSize="11.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1.88" android:gravity="end" android:text="15:00:00" android:textColor="#525866" android:textSize="10.5sp" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#E2ECFD"
+        android:orientation="horizontal"
+        android:paddingLeft="8dp"
+        android:paddingTop="6dp"
+        android:paddingRight="8dp"
+        android:paddingBottom="6dp">
+
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1.04" android:text="铁矿石 I2701" android:textColor="#1F2937" android:textSize="11.5sp" android:textStyle="bold" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="0.68" android:gravity="end" android:text="670.5" android:textColor="#1F2937" android:textSize="11.5sp" android:textStyle="bold" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="0.66" android:gravity="end" android:text="-1.03%" android:textColor="#128A46" android:textSize="11.5sp" />
+        <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1.88" android:gravity="end" android:text="15:00:00" android:textColor="#525866" android:textSize="10.5sp" />
+    </LinearLayout>
+</LinearLayout>

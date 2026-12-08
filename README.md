@@ -1,8 +1,8 @@
-# 期货贴水桌面悬浮看板（Windows）
+# 期货贴水看板（Windows 桌面版 / Android 手机版）
 
-一款超轻量的 Windows 原生桌面悬浮看板（单文件仅约 **234 KB**），用于实时监控 **上证50（IH）**、**沪深300（IF）**、**中证500（IC）**、**中证1000（IM）** 股指期货贴水以及 **铁矿石（I）**、**豆粕（M，价格与基差按整数展示）** 跨期贴水。
+一款超轻量的原生期货贴水看板（Windows 单文件仅约 **234 KB**，Android 原生安装包仅约 **198 KB**），用于实时监控 **上证50（IH）**、**沪深300（IF）**、**中证500（IC）**、**中证1000（IM）** 股指期货贴水以及 **铁矿石（I）**、**豆粕（M，价格与基差按整数展示）** 跨期贴水。
 
-零安装、零运行库依赖、无需任何 API Key，双击 `.exe` 即可常驻桌面；拖至屏幕边缘自动收起，鼠标悬停平滑滑出。
+零运行库依赖、无需任何 API Key：Windows 端双击 `.exe` 即可贴边悬浮常驻桌面；Android 端发送 `.apk` 至手机即可直接安装使用。
 
 ---
 
@@ -20,9 +20,18 @@
 
 ## 快速开始（直接下载运行）
 
+### Windows 桌面版
 1. 前往本仓库右侧的 **[Releases](../../releases/latest)** 页面，下载 `贴水看板.exe`。
 2. 直接双击运行即可（支持 Windows 10 / Windows 11 64 位系统，无需安装 Python 或其他软件）。
    > 若首次运行弹出 Windows Defender SmartScreen「Windows 已保护你的电脑」提示，点击 **「更多信息」→「仍要运行」** 即可（因个人开源程序未购买商业代码签名证书）。
+
+### Android 手机版（APK）
+1. 下载 `贴水看板.apk`（约 **198 KB**，支持 Android 7.0+ 及鸿蒙系统，仅申请联网权限 `INTERNET`）并发送至手机直接点击安装。
+2. 全部功能与计算口径与 Windows 端一致：
+   - 点击右上角 **「标的」** 按钮可连选显示标的（默认 `IC / IM / 铁矿石`，支持一键恢复默认）；
+   - 点击任意分组行或合约行可查看完整详情（涨跌额、贴水率、配对现货/近月、数据源与时间戳、交割日或个人持仓截止日）；
+   - **支持负一屏（最左侧页面）与桌面小组件**：在手机负一屏或桌面添加「贴水看板」小部件（默认 `4×4`，可自由拉伸高度并上下滚动查看全部已选标的；点小组件右上角「刷新」即刻拉取，在主 App 内刷新或修改「标的」后小组件瞬时同步，点任意行可直达主 App）；
+   - 切回手机桌面或息屏时自动暂停轮询，省电省流量，切回前台自动刷新。
 
 ---
 
@@ -69,6 +78,18 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 编译产物会生成在 `.\dist\贴水看板.exe`。
 
+### 编译 Android APK（Linux / WSL）
+需安装 JDK 17 与 Android SDK（`platforms;android-34` + `build-tools;34.0.0`），无需 Android Studio 或 Gradle：
+
+```bash
+read -rs -p "签名密钥口令: " ANDROID_KEY_PASS; echo
+export ANDROID_KEY_PASS
+bash ./android/build_apk.sh
+unset ANDROID_KEY_PASS
+```
+
+编译签名产物会生成在 `./dist/贴水看板.apk`（可通过环境变量 `ANDROID_KEYSTORE`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASS` 指定自定义签名密钥）。
+
 ---
 
 ## 目录结构
@@ -83,6 +104,19 @@ futures-basis-widget/
 │   ├── Program.cs         # 单实例保护与程序入口
 │   └── app.manifest       # Windows PerMonitorV2 高分屏 DPI 清晰度声明
 ├── build.ps1              # 调用 Windows 内置 csc.exe 一键编译单文件 .exe
+├── android/               # 纯原生 Android Java 工程与无 Gradle 一键打包脚本
+│   ├── src/.../MiniJson.java      # 零依赖 JSON 解析与序列化
+│   ├── src/.../Models.java        # 交易日历、合约滚动规则、配置与格式化
+│   ├── src/.../BasisEngine.java   # IH/IF/IC/IM 与铁矿石/豆粕行情源、收盘确认与节假日同步
+│   ├── src/.../MainActivity.java  # 原生竖屏 6 列表格、标的多选弹窗与行详情弹窗
+│   ├── src/.../BasisApplication.java    # 监听解锁事件触发小组件补刷
+│   ├── src/.../WidgetSnapshotStore.java # 小组件与主 App 共享预格式化快照与后台并行拉取
+│   ├── src/.../WidgetRefreshJob.java    # 系统后台任务拉取与防重入调度
+│   ├── src/.../BasisWidgetProvider.java # 桌面小组件 Provider、自适应贴合高度与盘中自动刷新
+│   ├── src/.../BasisWidgetService.java  # 小组件可滚动列表 RemoteViewsService
+│   ├── AndroidManifest.xml
+│   ├── res/                       # 多分辨率应用图标与网络安全配置
+│   └── build_apk.sh               # 调用 aapt2 / javac / d8 / zipalign / apksigner 打包签名
 ├── LICENSE                # MIT 开源协议
 └── README.md
 ```
